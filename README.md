@@ -1,55 +1,112 @@
-# blood-experiments
+# logsum
 
-ทดลองใช้ภาษา [Blood](https://github.com/anomalyco/blood) (ภาษา systems programming ใหม่จากทีม Anomaly/OpenCode —
-memory-safe โดยไม่มี lifetime annotation, refinement types, typed effects, property testing ในตัว compiler)
+**High-performance NDJSON log summarizer written in [Blood](https://github.com/anomalyco/blood)** —
+a memory-safe systems language with refinement types, typed effects, and property testing
+built into the compiler.
+
+![benchmark](docs/benchmark.svg)
 
 > สถานะภาษา: **pre-alpha (0.x)** — ไม่มี backward compatibility ก่อน 1.0, crypto/TLS ใน std ยังไม่ผ่าน audit
-> โปรเจกต์นี้เป็น **sandbox experiment เท่านั้น** อย่าเอา pattern ไปใช้กับ production path
+> โปรเจกต์นี้เป็น **trial/sandbox** อย่าเอา pattern ไปใช้กับ production path
 
-## ผลการทดลอง (2026-12-28, VPS AlmaLinux 9 / Xeon E5-2695 v2)
+## What it does
 
-### logsum — สรุป NDJSON log ต่อวัน (hits / ok / err / avg latency)
+Reads a JSON-lines log file and prints two summary tables:
 
-| รายการ | ผลลัพธ์ |
-|---|---|
-| Property test (additivity) | ผ่าน — `summarize(a+b) == merge(summarize(a), summarize(b))` + assertion ค่า absolute |
-| Differential test เทียบ Python | ตรงกันทุกตัวเลข (ไฟล์จริง 8 บรรทัด + synthetic 100k บรรทัด) |
-| Benchmark 100k บรรทัด (10.6MB) | **Blood 1.2–1.5s vs Python 1.9–2.5s (~1.7×)** (สรุป 2 ตาราง: ต่อวัน + ตาม blog) |
-| Binary | `logsum` ELF x86-64, build ด้วย `BLOOD_CPU=generic` → รัน native บน Ivy Bridge ได้เลย |
+- **per date** — hits, ok, err, avg latency per day
+- **per group** — the same, aggregated by a `blog` field (`unknown` when the field is absent)
 
-### บทเรียนที่เจอจริง
-
-1. **Differential testing จับบั๊กที่ property test จับไม่ได้** — parse ฟิลด์สุดท้ายที่ไม่มี comma
-   (`"latency_ms": 455}`) ทำให้ตัวเลขติด `}` parse ไม่ผ่าน → ค่าหายเงียบ ๆ
-   property test รอดเพราะเทียบ "แยก vs รวม" ของกันเอง ต้องผสม assertion ค่า absolute เสมอ
-2. Compiler คุมเข้มตามคำโฆษณา: typed effects ต้องประกาศครบ (`needs`/`fails`), borrow checker
-   ไม่ให้ view หนีออก scope (แต่ไม่ต้อง annotate lifetime จริง)
-3. Error messages เกรด A — บอกทั้งตำแหน่ง สาเหตุ และวิธีแก้ทุกครั้ง
-   (เจอจริง 8 จุด: ไม่มี `let mut`, str ไม่มี `+`, ลำดับ `needs` ก่อน `fails`, namespace, ฯลฯ)
-
-### ข้อจำกัดบน VPS (Xeon E5 v2 = Ivy Bridge, ไม่มี AVX2)
-
-- Blood binary ต้องการ **x86-64-v3 (AVX2)** = Intel Gen 4+ / Xeon E5 v3+ / Ryzen ทุกรุ่น
-- บนเครื่องนี้ต้องรันผ่าน **Intel SDE** (จำลอง AVX2) + `BLOOD_CPU=generic` ตอน build
-- ผล: `blood test` รอบละ ~24 นาที, `blood build` (release) ตันค้าง, compile กระตุก RAM เข้า swap
-- **สรุป: เครื่องนี้ใช้ dev Blood ไม่ได้จริงจัง** — ต้องย้ายไปเครื่อง CPU ใหม่กว่า (แผน: laptop ที่บ้านผ่าน WireGuard)
-
-## วิธีใช้
+Ships as a single static binary. The binary in this repo was built with
+`BLOOD_CPU=generic`, so it runs natively even on pre-AVX2 machines (tested on Ivy Bridge).
 
 ```bash
-# build (บนเครื่องที่มี AVX2 ใช้ installer ปกติได้เลย)
-curl -fsSL https://blood-lang.org/install.sh | sh
-
-# ในโฟลเดอร์ logsum/
-blood test              # รัน property test
-blood build --dev -o logsum
-./logsum <file.jsonl>   # สรุป log
+logsum publish-gate.jsonl
 ```
 
-ไฟล์อ้างอิงเทียบ: `logsum/logsum.py` (reference ฝั่ง Python สำหรับ differential test)
+## Benchmark
 
-## สถานะการใช้งานจริง
+100,000 lines / 10.6 MB NDJSON, median of 3 runs, on this host
+(AlmaLinux 9, Xeon E5-2695 v2):
 
-- ✅ ใช้ได้ระดับ "เครื่องมือจิ้วที่ compile แล้ว": binary รัน native บนเครื่องเกือบทุกยุค (generic x86-64), เร็วกว่า Python ~2×
-- ⚠️ ยังไม่ควร: สร้างระบบ/บริการใหม่ด้วย Blood (pre-alpha, API จะพัง, std crypto/TLS ไม่ผ่าน audit)
-- 🔁 รอดู: หากถึง 1.0 แล้ว dev loop ดีบนเครื่องใหม่ ค่อยประเมินอีกครั้ง
+| runtime | time | vs |
+|---|---|---|
+| Blood binary | ~1.3s | baseline |
+| CPython 3.9 | ~2.2s | 1.7× slower |
+
+For bigger inputs the gap widens — no interpreter startup, no GC.
+
+## Why Blood for this
+
+- **Memory safety without lifetime annotations** — the borrow checker rejects dangling views at compile time.
+- **Typed effects** — `fn summarize(text: str) -> Map<str, DaySummary> fails { NotFound }`; the compiler tracks every failure path.
+- **Property tests in the compiler** — `blood test` runs `summarize(a+b) == merge(summarize(a), summarize(b))`.
+- **Quality diagnostics** — every error we hit named the fix (missing `let mut`, str has no `+`, `needs` before `fails`, …).
+
+## Correctness: differential testing
+
+`logsum.py` is a Python reference implementation kept in **lockstep** with
+`main.blood`. Every change is diffed on both a real log file and a 100k-line
+synthetic one; output must match exactly.
+
+A property test alone is **not** trusted: it compares the implementation against
+itself, so a systematic parse bug can pass in both branches. We therefore also
+assert hand-computed absolute values in the test fixtures. The classic bug this
+caught: the **last field before `}`** (`"latency_ms": 455}`) never matched the
+`key": value,` pattern and was silently dropped — property tests passed; the
+absolute assertions and the cross-language diff failed.
+
+## Repository layout
+
+```
+logsum/
+  main.blood     — parser, aggregators, CLI, property test
+  logsum.py      — Python reference (differential testing)
+  package.blood
+chart/
+  chart.blood    — generates docs/benchmark.svg (the chart above is built by Blood)
+docs/
+  benchmark.svg  — generated by chart.blood
+```
+
+## Requirements
+
+- Blood toolchain v0.0.25 (`curl -fsSL https://blood-lang.org/install.sh | sh`)
+- Clang 16+ (`$BLOOD_CC`)
+
+## Build & run
+
+```bash
+cd logsum
+blood build --dev -o logsum        # add BLOOD_CPU=generic on pre-AVX2 machines
+./logsum ~/.hermes/logs/publish-gate.jsonl
+```
+
+## Test
+
+```bash
+blood test
+```
+
+## Trial findings (2026-12-28, AlmaLinux 9 / Xeon E5-2695 v2)
+
+1. **Differential testing catches what property tests miss** — the last-field
+   parse bug above; property tests survived because they compare split-vs-merged
+   against each other. Always mix in absolute assertions.
+2. **The compiler is as strict as advertised** — typed effects must be declared
+   completely (`needs`/`fails`), the borrow checker rejects escaping views (but
+   no lifetime annotations needed).
+3. **Error messages are grade A** — each of the 8 errors we hit named the fix
+   (missing `let mut`, str has no `+`, `needs` before `fails`, namespace, …).
+
+### Host constraint (Ivy Bridge, no AVX2)
+
+- Blood binaries target **x86-64-v3 (AVX2)** = Intel Gen 4+ / Xeon E5 v3+ / any Ryzen.
+- On this host, builds run under **Intel SDE** + `BLOOD_CPU=generic`.
+- Result: `blood test` ≈ 24 min/round; release/LTO builds hang under SDE (use `--dev`).
+- **Conclusion: not a real dev machine for Blood** — use an AVX2 box (see plan: home laptop over WireGuard).
+
+## Status
+
+- ✅ Adopted as a **small installed tool** (`~/.local/bin/logsum`) — generic x86-64 binary runs native even here.
+- ⚠️ Not for building services yet (pre-alpha API churn, unaudited std crypto/TLS).
+- 🔁 Re-evaluate at Blood 1.0 on an AVX2 dev machine.

@@ -1,3 +1,4 @@
 /logsum/logsum
+/chart/chart
 *.o
 .blood/
