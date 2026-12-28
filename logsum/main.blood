@@ -33,6 +33,13 @@ fn parse_latency(line: str) -> u64 {
     std.num.parse_u64(rest[..end]) ?? 0
 }
 
+fn parse_blog(line: str) -> str fails { NotFound } {
+    let key = "\"blog\": \""
+    let start = (line.find(key) ?? return "unknown") + key.len()
+    let rest = line[start..]
+    rest[..rest.find("\"")?].clone()
+}
+
 fn summarize(text: str) -> Map<str, DaySummary> fails { NotFound } {
     let result = Map.new<str, DaySummary>()
     for line in text.lines() {
@@ -53,6 +60,26 @@ fn summarize(text: str) -> Map<str, DaySummary> fails { NotFound } {
     result
 }
 
+fn summarize_by_blog(text: str) -> Map<str, DaySummary> fails { NotFound } {
+    let result = Map.new<str, DaySummary>()
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let blog = parse_blog(line)?
+        let status = parse_status(line)?
+        let lat = parse_latency(line)
+        let d = result.lookup(blog).unwrap_or(DaySummary { hits: 0, ok: 0, err: 0, latency_total: 0 })
+        d.hits += 1
+        d.latency_total += lat
+        if status == "ok" {
+            d.ok += 1
+        } else {
+            d.err += 1
+        }
+        result.insert(blog.clone(), d)
+    }
+    result
+}
+
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.NotFound } {
     provide { std.sys.Host } {
         let args = std.os.args()
@@ -67,13 +94,19 @@ pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.NotFound } {
             let avg = if d.hits > 0 { d.latency_total / d.hits } else { 0 }
             std.sys.Stdio.write_out("$date   ${d.hits}   ${d.ok}   ${d.err}   $avg\n")?
         }
+        let blogs = summarize_by_blog(text)?
+        std.sys.Stdio.write_out("\nper blog:\nblog       hits   ok   err   avg_ms\n")?
+        blogs.for_each { blog, d =>
+            let avg = if d.hits > 0 { d.latency_total / d.hits } else { 0 }
+            std.sys.Stdio.write_out("$blog   ${d.hits}   ${d.ok}   ${d.err}   $avg\n")?
+        }
         0
     }
 }
 
 test "summary of concatenated logs equals merged summaries" {
-    let a = "{\"ts\": \"2026-12-01T10:00:00+07:00\", \"status\": \"ok\", \"latency_ms\": 100}\n{\"ts\": \"2026-12-01T11:00:00+07:00\", \"status\": \"error\", \"latency_ms\": 50}\n"
-    let b = "{\"ts\": \"2026-12-02T09:00:00+07:00\", \"status\": \"ok\", \"latency_ms\": 200}\n"
+    let a = "{\"ts\": \"2026-12-01T10:00:00+07:00\", \"blog\": \"tummy\", \"status\": \"ok\", \"latency_ms\": 100}\n{\"ts\": \"2026-12-01T11:00:00+07:00\", \"blog\": \"tummy\", \"status\": \"error\", \"latency_ms\": 50}\n"
+    let b = "{\"ts\": \"2026-12-02T09:00:00+07:00\", \"blog\": \"neng\", \"status\": \"ok\", \"latency_ms\": 200}\n"
 
     let sa = summarize(a)?
     let sb = summarize(b)?
@@ -98,4 +131,11 @@ test "summary of concatenated logs equals merged summaries" {
     let total = 0
     sab.for_each { _, d => total += d.hits }
     assert total == 3
+
+    // สรุปตาม blog: tummy จาก a มี 2 hits, neng จาก b latency รวม 200
+    let ab = summarize_by_blog(a)?
+    assert ab.get("tummy")?.hits == 2
+    let bb = summarize_by_blog(b)?
+    assert bb.get("neng")?.latency_total == 200
+    assert bb.get("neng")?.ok == 1
 }

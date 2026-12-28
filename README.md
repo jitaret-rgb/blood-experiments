@@ -14,7 +14,7 @@ memory-safe โดยไม่มี lifetime annotation, refinement types, type
 |---|---|
 | Property test (additivity) | ผ่าน — `summarize(a+b) == merge(summarize(a), summarize(b))` + assertion ค่า absolute |
 | Differential test เทียบ Python | ตรงกันทุกตัวเลข (ไฟล์จริง 8 บรรทัด + synthetic 100k บรรทัด) |
-| Benchmark 100k บรรทัด (10.6MB) | **Blood 0.53–0.58s vs Python 1.05–1.20s (~2×)** |
+| Benchmark 100k บรรทัด (10.6MB) | **Blood 1.2–1.5s vs Python 1.9–2.5s (~1.7×)** (สรุป 2 ตาราง: ต่อวัน + ตาม blog) |
 | Binary | `logsum` ELF x86-64, build ด้วย `BLOOD_CPU=generic` → รัน native บน Ivy Bridge ได้เลย |
 
 ### บทเรียนที่เจอจริง
