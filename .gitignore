@@ -1,4 +1,3 @@
-logsum
-logsum.blood*
+/logsum/logsum
 *.o
 .blood/

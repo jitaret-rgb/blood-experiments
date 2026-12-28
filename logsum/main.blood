@@ -1,0 +1,101 @@
+namespace logsum
+// logsum — สรุป NDJSON log ต่อวัน: จำนวน hit, ok/err, latency เฉลี่ย
+// demo ภาษา Blood: typed effects, Map, loop, property test
+
+@derive(Copy)
+struct DaySummary {
+    hits: u64,
+    ok: u64,
+    err: u64,
+    latency_total: u64,
+}
+
+fn parse_date(line: str) -> str fails { NotFound } {
+    // ดึง "2026-12-12" จาก "ts": "2026-12-12T22:58:56+07:00"
+    let key = "\"ts\": \""
+    let start = line.find(key)? + key.len()
+    line[start..start + 10]
+}
+
+fn parse_status(line: str) -> str fails { NotFound } {
+    let key = "\"status\": \""
+    let start = line.find(key)? + key.len()
+    let rest = line[start..]
+    rest[..rest.find("\"")?].clone()
+}
+
+fn parse_latency(line: str) -> u64 {
+    let key = "\"latency_ms\": "
+    let start = (line.find(key) ?? return 0) + key.len()
+    let rest = line[start..]
+    // ตัดที่ ',' ก่อน ถ้าไม่มี (latency_ms เป็นฟิลด์สุดท้าย) ตัดที่ '}' แทน กันเลขติดปีกกา
+    let end = rest.find(",") ?? (rest.find("}") ?? rest.len())
+    std.num.parse_u64(rest[..end]) ?? 0
+}
+
+fn summarize(text: str) -> Map<str, DaySummary> fails { NotFound } {
+    let result = Map.new<str, DaySummary>()
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let date = parse_date(line)?
+        let status = parse_status(line)?
+        let lat = parse_latency(line)
+        let d = result.lookup(date).unwrap_or(DaySummary { hits: 0, ok: 0, err: 0, latency_total: 0 })
+        d.hits += 1
+        d.latency_total += lat
+        if status == "ok" {
+            d.ok += 1
+        } else {
+            d.err += 1
+        }
+        result.insert(date.clone(), d)
+    }
+    result
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.NotFound } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            std.sys.Stdio.write_out("usage: logsum <file.jsonl>\n")?
+            return 1
+        }
+        let text = std.sys.Fs.read_text(args[0])?
+        let result = summarize(text)?
+        std.sys.Stdio.write_out("date        hits   ok   err   avg_ms\n")?
+        result.for_each { date, d =>
+            let avg = if d.hits > 0 { d.latency_total / d.hits } else { 0 }
+            std.sys.Stdio.write_out("$date   ${d.hits}   ${d.ok}   ${d.err}   $avg\n")?
+        }
+        0
+    }
+}
+
+test "summary of concatenated logs equals merged summaries" {
+    let a = "{\"ts\": \"2026-12-01T10:00:00+07:00\", \"status\": \"ok\", \"latency_ms\": 100}\n{\"ts\": \"2026-12-01T11:00:00+07:00\", \"status\": \"error\", \"latency_ms\": 50}\n"
+    let b = "{\"ts\": \"2026-12-02T09:00:00+07:00\", \"status\": \"ok\", \"latency_ms\": 200}\n"
+
+    let sa = summarize(a)?
+    let sb = summarize(b)?
+    let sab = summarize("${a}${b}")?
+
+    // วันที่ 1 จาก a+b ต้องเท่ากับของ a อย่างเดียว
+    let d1 = sab.get("2026-12-01")?
+    let d1a = sa.get("2026-12-01")?
+    assert d1.hits == d1a.hits
+    assert d1.ok == d1a.ok
+    assert d1.err == d1a.err
+    assert d1.latency_total == d1a.latency_total
+
+    // วันที่ 2 ต้องเท่ากับของ b — และ latency ต้องถูกต้องแบบ absolute (b มี latency_ms เป็นฟิลด์สุดท้าย ไม่มี comma)
+    let d2 = sab.get("2026-12-02")?
+    let d2b = sb.get("2026-12-02")?
+    assert d2.hits == d2b.hits
+    assert d2.latency_total == d2b.latency_total
+    assert d2.latency_total == 200
+
+    // รวมทุกวันต้องได้ 3 hits
+    let total = 0
+    sab.for_each { _, d => total += d.hits }
+    assert total == 3
+}
