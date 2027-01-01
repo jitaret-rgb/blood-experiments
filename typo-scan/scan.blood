@@ -1,0 +1,185 @@
+namespace typo_scan
+
+/// รายการใน wordlist: คำผิด + คำแนะนำ (suggestion = "" = แจ้งอย่างเดียว)
+pub struct Entry {
+    pub wrong: str,
+    pub suggestion: str,
+}
+
+/// ผลตรวจหนึ่งตำแหน่ง: col นับเป็นอักขระ (Unicode scalar) 1-based
+pub struct Finding {
+    pub file: str,
+    pub line: u64,
+    pub col: u64,
+    pub found: str,
+    pub suggestion: str,
+}
+
+/// ไฟล์ดิบที่อ่านมาแล้ว (bytes) รอ decode เป็น str
+pub struct RawFile {
+    pub path: str,
+    pub bytes: Vec<u8>,
+}
+
+pub struct ScanReport {
+    pub findings: Vec<Finding>,
+    pub errors: Vec<str>,
+}
+
+pub struct Cli {
+    pub help: bool,
+    pub err: str,
+    pub wordlist: Option<str>,
+    pub paths: Vec<str>,
+}
+
+/// ตัวอักษรไทย U+0E00-U+0E7F = 3584-3647
+pub fn is_thai(c: u32) -> bool {
+    c >= 3584 && c <= 3647
+}
+
+/// parse wordlist: บรรทัด `#` = comment, `คำผิด<TAB>คำแนะนำ`, ไม่มี TAB = แจ้งอย่างเดียว
+/// TAB ที่สองขึ้นไปกลายเป็นช่องว่างในคำแนะนำ (รักษาตาราง TSV ให้ครบ 5 คอลัมน์)
+pub fn parse_wordlist(text: str) -> Vec<Entry> {
+    let out = Vec.new<Entry>()
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        if t.starts_with("#") { continue }
+        let at = line.find("\t") ?? line.len()
+        let wrong = line[..at].trim().clone()
+        if wrong.is_empty() { continue }
+        let suggestion = if at < line.len() { line[at + 1..].trim().replace("\t", " ") } else { "" }
+        out.push(Entry { wrong: wrong, suggestion: suggestion })
+    }
+    out
+}
+
+/// ตรวจบรรทัดเดียว: เดินทีละอักขระ (decode_char) — จับทุกตำแหน่งที่เจอ (รวมที่ซ้อนทับกัน)
+/// boundary: อักขระก่อน/หลังต้องไม่ใช่ตัวอักษรไทย
+priv fn scan_line_into(file: str, line_no: u64, line: str, entries: Vec<Entry>, mut out: Vec<Finding>) {
+    let pos: u64 = 0
+    let col: u64 = 1
+    let prev: u32 = 0
+    while pos < line.len() {
+        let i: u64 = 0
+        while i < entries.len() {
+            let e = entries[i]
+            let w = e.wrong
+            if !w.is_empty() && line.len() >= pos + w.len() && std.text.matches_at(line, pos, w) {
+                let before_ok = pos == 0 || !is_thai(prev)
+                let end = pos + w.len()
+                let after_ok = if end >= line.len() {
+                    true
+                } else {
+                    let d = std.text.decode_char(line, end)
+                    let cp: u32 = d.c
+                    !is_thai(cp)
+                }
+                if before_ok && after_ok {
+                    out.push(Finding { file: file.clone(), line: line_no, col: col, found: w.clone(), suggestion: e.suggestion.clone() })
+                }
+            }
+            i += 1
+        }
+        let d = std.text.decode_char(line, pos)
+        let cp: u32 = d.c
+        prev = cp
+        pos += d.len
+        col += 1
+    }
+}
+
+pub fn scan_text_into(path: str, text: str, entries: Vec<Entry>, mut out: Vec<Finding>) {
+    let lines = text.lines()
+    let li: u64 = 0
+    while li < lines.len() {
+        scan_line_into(path, li + 1, lines[li], entries, mut out)
+        li += 1
+    }
+}
+
+pub fn scan_text(path: str, text: str, entries: Vec<Entry>) -> Vec<Finding> {
+    let out = Vec.new<Finding>()
+    scan_text_into(path, text, entries, mut out)
+    out
+}
+
+/// decode UTF-8 แบบไม่ fail: ไบต์เสีย -> .None (report error ไม่ crash)
+pub fn decode_utf8(bytes: Vec<u8>) -> Option<str> {
+    let s: Option<str> = try std.text.from_utf8_slice(bytes)
+    s
+}
+
+/// ตรวจทั้งชุดไฟล์: ไฟล์ UTF-8 เสียกลายเป็น error line แล้วตรวจไฟล์ที่เหลือต่อ
+pub fn scan_batch(files: Vec<RawFile>, entries: Vec<Entry>) -> ScanReport {
+    let findings = Vec.new<Finding>()
+    let errors = Vec.new<str>()
+    for f in files {
+        match decode_utf8(f.bytes) {
+            .Some(text) => scan_text_into(f.path.clone(), text, entries, mut findings),
+            .None => errors.push("file is not valid UTF-8: ${f.path}"),
+        }
+    }
+    ScanReport { findings: findings, errors: errors }
+}
+
+pub fn render_findings(findings: Vec<Finding>) -> str {
+    let out = ""
+    for f in findings {
+        out.push("${f.file}\t${f.line}\t${f.col}\t${f.found}\t${f.suggestion}\n")
+    }
+    out
+}
+
+pub fn render_summary(findings: Vec<Finding>) -> str {
+    let n = findings.len()
+    let files = Set.new<str>()
+    for f in findings {
+        files.insert(f.file.clone())
+    }
+    "พบ $n คำผิด ใน ${files.len()} ไฟล์\n"
+}
+
+/// 0 = สะอาด, 1 = พบคำผิด, 2 = error (error ชนะ)
+pub fn exit_code(findings: u64, errors: u64) -> u8 {
+    if errors > 0 {
+        2
+    } else if findings > 0 {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn parse_args(args: Vec<str>) -> Cli {
+    let help = false
+    let err = ""
+    let wordlist: Option<str> = .None
+    let paths = Vec.new<str>()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            help = true
+        } else if a == "--wordlist" {
+            if i + 1 < args.len() {
+                wordlist = .Some(args[i + 1].clone())
+                i += 1
+            } else if err.is_empty() {
+                err = "--wordlist needs a file argument"
+            }
+        } else if a.starts_with("-") {
+            if err.is_empty() {
+                err = "unknown option: $a"
+            }
+        } else {
+            paths.push(a.clone())
+        }
+        i += 1
+    }
+    if paths.is_empty() && err.is_empty() && !help {
+        err = "no input paths"
+    }
+    Cli { help: help, err: err, wordlist: wordlist, paths: paths }
+}

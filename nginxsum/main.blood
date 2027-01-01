@@ -1,0 +1,426 @@
+namespace nginxsum
+// nginxsum — สรุป nginx JSON access log (หนึ่ง JSON object ต่อบรรทัด) แบบรายวัน:
+//   top paths (ตัด query string เรียงตามจำนวน), จำนวนต่อ status code + กลุ่ม 2xx/3xx/4xx/5xx,
+//   remote_addr ที่โผล่บ่อยสุด top N
+// parse แบบ string-scan (ไม่พึ่ง std.json) — บรรทัดที่ขาด field จำเป็น
+// (time_local/request/status/remote_addr) จะถูกข้ามอย่างเงียบ ๆ
+
+struct Rec {
+    day: str,
+    path: str,
+    status: u64,
+    addr: str,
+}
+
+// ---- parse: ดึง field จากบรรทัด JSON ด้วย find (แบบ logsum) ----
+
+fn field_str(line: str, key: str) -> str fails { NotFound } {
+    let pat = "\"$key\": \""
+    let start = line.find(pat)? + pat.len()
+    let rest = line[start..]
+    rest[..rest.find("\"")?].clone()
+}
+
+fn field_num(line: str, key: str) -> u64 fails { NotFound, std.Malformed, std.Overflow } {
+    let pat = "\"$key\": "
+    let start = line.find(pat)? + pat.len()
+    let rest = line[start..]
+    // ตัวเลขจบด้วย ',' หรือ '}' — ถ้าไม่มีทั้งคู่ (ค่าสุดท้ายก่อนจบบรรทัด) ใช้ความยาวแทน
+    let end = rest.find(",") ?? (rest.find("}") ?? rest.len())
+    std.num.parse_u64(rest[..end].clone())?
+}
+
+// "12/Dec/2026:10:00:00 +0700" → "12/Dec/2026"
+fn parse_day(line: str) -> str fails { NotFound } {
+    let tl = field_str(line, "time_local")?
+    let end = tl.find(":")?
+    tl[..end].clone()
+}
+
+// "GET /api/users?page=2 HTTP/1.1" → "/api/users"
+fn parse_path(line: str) -> str fails { NotFound } {
+    let req = field_str(line, "request")?
+    let url = req.split(" ").get(1)?
+    let end = url.find("?") ?? url.len()
+    url[..end].clone()
+}
+
+fn parse_rec(line: str) -> Rec fails { NotFound, std.Malformed, std.Overflow } {
+    Rec {
+        day: parse_day(line)?,
+        path: parse_path(line)?,
+        status: field_num(line, "status")?,
+        addr: field_str(line, "remote_addr")?,
+    }
+}
+
+// ---- โครงสร้างสรุป: flat map คีย์ "วัน\tสิ่งที่นับ" เพื่อให้ merge/เทียบง่าย ----
+
+struct Summary {
+    hits: Map<str, u64>,    // day -> hits
+    codes: Map<str, u64>,   // "day\t200" -> n
+    groups: Map<str, u64>,  // "day\t4xx" -> n
+    paths: Map<str, u64>,   // "day\t/api/users" -> n
+    addrs: Map<str, u64>,   // "day\t10.0.0.1" -> n
+}
+
+fn empty_summary() -> Summary {
+    Summary {
+        hits: Map.new<str, u64>(),
+        codes: Map.new<str, u64>(),
+        groups: Map.new<str, u64>(),
+        paths: Map.new<str, u64>(),
+        addrs: Map.new<str, u64>(),
+    }
+}
+
+fn group_of(code: u64) -> str {
+    let g = code / 100
+    if g == 2 { "2xx" }
+    else if g == 3 { "3xx" }
+    else if g == 4 { "4xx" }
+    else if g == 5 { "5xx" }
+    else { "other" }
+}
+
+fn bump(mut m: Map<str, u64>, k: str) {
+    let c = m.lookup(k).unwrap_or(0u64)
+    m.insert(k.clone(), c + 1)
+}
+
+fn add_rec(mut s: Summary, r: Rec) {
+    let code = std.text.show(r.status)
+    let g = group_of(r.status)
+    bump(mut s.hits, r.day)
+    bump(mut s.codes, "${r.day}\t$code")
+    bump(mut s.groups, "${r.day}\t$g")
+    bump(mut s.paths, "${r.day}\t${r.path}")
+    bump(mut s.addrs, "${r.day}\t${r.addr}")
+}
+
+fn summarize(text: str) -> Summary {
+    let s = empty_summary()
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let got: Option<Rec> = try parse_rec(line)
+        let .Some(r) = got else { continue }
+        add_rec(mut s, r)
+    }
+    s
+}
+
+// ---- merge + เทียบความเท่ากัน ----
+
+fn merge_maps(mut out: Map<str, u64>, src: Map<str, u64>) {
+    src.for_each { k, v =>
+        out.insert(k.clone(), out.lookup(k).unwrap_or(0u64) + v)
+    }
+}
+
+fn merge(a: Summary, b: Summary) -> Summary {
+    let out = empty_summary()
+    merge_maps(mut out.hits, a.hits)
+    merge_maps(mut out.codes, a.codes)
+    merge_maps(mut out.groups, a.groups)
+    merge_maps(mut out.paths, a.paths)
+    merge_maps(mut out.addrs, a.addrs)
+    merge_maps(mut out.hits, b.hits)
+    merge_maps(mut out.codes, b.codes)
+    merge_maps(mut out.groups, b.groups)
+    merge_maps(mut out.paths, b.paths)
+    merge_maps(mut out.addrs, b.addrs)
+    out
+}
+
+fn cnt(m: Map<str, u64>, k: str) -> u64 {
+    m.lookup(k).unwrap_or(0u64)
+}
+
+fn maps_equal(x: Map<str, u64>, y: Map<str, u64>) -> bool {
+    if x.len() != y.len() { return false }
+    let ok = true
+    x.for_each { k, v =>
+        if !y.contains(k) { ok = false }
+        else if y.lookup(k).unwrap_or(0u64) != v { ok = false }
+    }
+    ok
+}
+
+fn summaries_equal(a: Summary, b: Summary) -> bool {
+    maps_equal(a.hits, b.hits)
+        && maps_equal(a.codes, b.codes)
+        && maps_equal(a.groups, b.groups)
+        && maps_equal(a.paths, b.paths)
+        && maps_equal(a.addrs, b.addrs)
+}
+
+fn total_hits(s: Summary) -> u64 {
+    let t: u64 = 0
+    s.hits.for_each { _, n => t += n }
+    t
+}
+
+// ---- top N ของวัน: count มาก→น้อย, เท่ากันให้ตัวที่มาก่อนใน log ชนะ ----
+
+fn top_n_day(m: Map<str, u64>, prefix: str, n: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let used = Vec.new<str>()
+    let i: u64 = 0
+    while i < n {
+        let best = ""
+        let best_cnt: u64 = 0
+        let found = false
+        m.for_each { k, v =>
+            if k.starts_with(prefix) && !used.contains(k) && v > best_cnt {
+                best = k.clone()
+                best_cnt = v
+                found = true
+            }
+        }
+        if !found { break }
+        out.push(best[prefix.len()..].clone())
+        used.push(best.clone())
+        i += 1
+    }
+    out
+}
+
+// ---- reference implementation: naive ทำทีละบรรทัด (ไว้เทียบ differential) ----
+// ตัดบรรทัดเป็น chunk ที่ ", " แล้วอ่าน "key": value จากแต่ละ chunk —
+// คนละเทคนิคกับ find-by-key ข้างบน เพื่อให้การเทียบมีความหมาย
+
+fn naive_summarize(text: str) -> Summary {
+    let s = empty_summary()
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let day = ""
+        let path = ""
+        let addr = ""
+        let code: u64 = 0
+        let has_day = false
+        let has_req = false
+        let has_addr = false
+        let has_code = false
+        for chunk in line.split(", ") {
+            let t1 = chunk.trim()
+            let t2 = if t1.starts_with("{") { t1[1..].clone() } else { t1.clone() }
+            let t3 = if t2.ends_with("}") { t2[..t2.len() - 1].clone() } else { t2.clone() }
+            let sp = t3.find("\": ") ?? 0
+            if sp == 0 { continue }
+            let key = t3[1..sp].clone()
+            let v1 = t3[sp + 3..].clone()
+            let v2 = if v1.starts_with("\"") { v1[1..].clone() } else { v1.clone() }
+            let v3 = if v2.ends_with("\"") { v2[..v2.len() - 1].clone() } else { v2.clone() }
+            if key == "time_local" {
+                day = v3.split(":").get_cloned(0).unwrap_or("")
+                has_day = true
+            } else if key == "request" {
+                let url = v3.split(" ").get_cloned(1).unwrap_or("")
+                let q = url.find("?") ?? url.len()
+                path = url[..q].clone()
+                has_req = true
+            } else if key == "status" {
+                let st: Option<u64> = try std.num.parse_u64(v3)
+                if st is .Some(n) {
+                    code = n
+                    has_code = true
+                }
+            } else if key == "remote_addr" {
+                addr = v3.clone()
+                has_addr = true
+            }
+        }
+        if has_day && has_req && has_code && has_addr {
+            // นับแบบ naive: สร้างคีย์แล้วบวกหนึ่งตรง ๆ ไม่ผ่าน add_rec
+            s.hits.insert(day.clone(), s.hits.lookup(day).unwrap_or(0u64) + 1)
+            let ck = "$day\t${std.text.show(code)}"
+            s.codes.insert(ck.clone(), s.codes.lookup(ck).unwrap_or(0u64) + 1)
+            let gk = "$day\t${group_of(code)}"
+            s.groups.insert(gk.clone(), s.groups.lookup(gk).unwrap_or(0u64) + 1)
+            let pk = "$day\t$path"
+            s.paths.insert(pk.clone(), s.paths.lookup(pk).unwrap_or(0u64) + 1)
+            let ak = "$day\t$addr"
+            s.addrs.insert(ak.clone(), s.addrs.lookup(ak).unwrap_or(0u64) + 1)
+        }
+    }
+    s
+}
+
+// ---- แสดงผลเป็น text table ----
+
+fn render_day(s: Summary, day: str) -> str {
+    let pfx = "$day\t"
+    let out = "\n== $day ==  hits: ${cnt(s.hits, day)}\n"
+    out = "${out}status codes:"
+    s.codes.for_each { k, v =>
+        if k.starts_with(pfx) {
+            out = "${out}   ${k[pfx.len()..]} x$v"
+        }
+    }
+    out = "${out}\ntop paths:\n"
+    for p in top_n_day(s.paths, pfx, 5) {
+        let c = cnt(s.paths, "$pfx$p")
+        out = "${out}   $c   $p\n"
+    }
+    out = "${out}top remote_addr:\n"
+    for a in top_n_day(s.addrs, pfx, 5) {
+        let c = cnt(s.addrs, "$pfx$a")
+        out = "${out}   $c   $a\n"
+    }
+    out
+}
+
+fn render(s: Summary) -> str {
+    let out = "nginxsum — daily summary (nginx JSON access log)\n\n"
+    out = "${out}day          hits  2xx  3xx  4xx  5xx  other\n"
+    let days = Vec.new<str>()
+    s.hits.for_each { day, _ => days.push(day.clone()) }
+    for day in days {
+        let g2 = cnt(s.groups, "${day}\t2xx")
+        let g3 = cnt(s.groups, "${day}\t3xx")
+        let g4 = cnt(s.groups, "${day}\t4xx")
+        let g5 = cnt(s.groups, "${day}\t5xx")
+        let go = cnt(s.groups, "${day}\tother")
+        out = "${out}${day}   ${cnt(s.hits, day)}   $g2   $g3   $g4   $g5   $go\n"
+    }
+    for day in days {
+        out = "${out}${render_day(s, day)}"
+    }
+    out
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            std.sys.Stdio.write_out("usage: nginxsum <access.log.jsonl>\n")?
+            return 1
+        }
+        let text = std.sys.Fs.read_text(args[0])?
+        std.sys.Stdio.write_out(render(summarize(text)))?
+        0
+    }
+}
+
+// ---- fixture: 24 บรรทัด ครอบ 4xx/5xx, query string, body_bytes_sent = "-", field หาย ----
+// บรรทัดที่ 8 (ไม่มี status), 13 (ไม่มี time_local), 16 (ไม่มี request), 19 (ไม่มี remote_addr)
+// ต้องถูกข้าม → เหลือ 20 บรรทัดที่นับ (วันละ 10)
+
+fn fixture_text() -> str {
+    r#"{"remote_addr": "10.0.0.1", "time_local": "12/Dec/2026:10:00:00 +0700", "request": "GET /api/users?page=2 HTTP/1.1", "status": 200, "body_bytes_sent": 512, "http_referer": "-", "http_user_agent": "curl/8.4.0"}
+{"remote_addr": "10.0.0.1", "time_local": "12/Dec/2026:10:00:05 +0700", "request": "GET /api/users?page=3 HTTP/1.1", "status": 200, "body_bytes_sent": 480, "http_referer": "-", "http_user_agent": "curl/8.4.0"}
+{"remote_addr": "10.0.0.2", "time_local": "12/Dec/2026:10:01:00 +0700", "request": "GET / HTTP/1.1", "status": 301, "body_bytes_sent": 0, "http_referer": "-", "http_user_agent": "Mozilla/5.0 (compatible; Bot/1.0)"}
+{"remote_addr": "10.0.0.2", "time_local": "12/Dec/2026:10:02:00 +0700", "request": "GET /missing HTTP/1.1", "status": 404, "body_bytes_sent": 162, "http_referer": "-", "http_user_agent": "Mozilla/5.0 (compatible; Bot/1.0)"}
+{"remote_addr": "10.0.0.3", "time_local": "12/Dec/2026:10:03:00 +0700", "request": "POST /api/login HTTP/1.1", "status": 500, "body_bytes_sent": "-", "http_referer": "-", "http_user_agent": "python-requests/2.31"}
+{"remote_addr": "10.0.0.3", "time_local": "12/Dec/2026:10:04:00 +0700", "request": "GET /health HTTP/1.1", "status": 200, "body_bytes_sent": 2}
+{"remote_addr": "10.0.0.1", "time_local": "12/Dec/2026:10:05:00 +0700", "request": "GET /admin HTTP/1.1", "status": 403, "body_bytes_sent": 162, "http_referer": "https://example.com/", "http_user_agent": "curl/8.4.0"}
+{"remote_addr": "10.0.0.9", "time_local": "12/Dec/2026:10:06:00 +0700", "request": "GET /oops HTTP/1.1", "body_bytes_sent": 0}
+{"remote_addr": "10.0.0.4", "time_local": "12/Dec/2026:22:59:59 +0700", "request": "GET /api/users?limit=1 HTTP/1.1", "status": 502, "body_bytes_sent": "-", "http_referer": "-", "http_user_agent": "curl/8.4.0"}
+{"remote_addr": "10.0.0.1", "time_local": "13/Dec/2026:00:00:00 +0700", "request": "GET / HTTP/1.1", "status": 200, "body_bytes_sent": 512, "http_referer": "-", "http_user_agent": "curl/8.4.0"}
+{"remote_addr": "10.0.0.5", "time_local": "13/Dec/2026:00:01:00 +0700", "request": "GET /search?q=blood HTTP/1.1", "status": 200, "body_bytes_sent": 2048, "http_referer": "https://example.com/search", "http_user_agent": "Mozilla/5.0 (X11; Linux x86_64)"}
+{"remote_addr": "10.0.0.5", "time_local": "13/Dec/2026:00:02:00 +0700", "request": "GET /search?q=nginx HTTP/1.1", "status": 200, "body_bytes_sent": 1024, "http_referer": "https://example.com/search", "http_user_agent": "Mozilla/5.0 (X11; Linux x86_64)"}
+{"remote_addr": "10.0.0.6", "request": "GET /bad HTTP/1.1", "status": 404, "body_bytes_sent": 162}
+{"remote_addr": "10.0.0.5", "time_local": "13/Dec/2026:00:03:00 +0700", "request": "POST /api/login HTTP/1.1", "status": 500, "body_bytes_sent": "-", "http_referer": "-", "http_user_agent": "Mozilla/5.0 (X11; Linux x86_64)"}
+{"remote_addr": "10.0.0.6", "time_local": "13/Dec/2026:08:00:00 +0700", "request": "GET /missing HTTP/1.1", "status": 404, "body_bytes_sent": 162, "http_referer": "-", "http_user_agent": "curl/8.4.0"}
+{"remote_addr": "10.0.0.7", "time_local": "13/Dec/2026:08:01:00 +0700", "status": 200, "body_bytes_sent": 0}
+{"remote_addr": "10.0.0.1", "time_local": "13/Dec/2026:08:02:00 +0700", "request": "GET /api/users HTTP/1.1", "status": 200, "body_bytes_sent": 480, "http_referer": "-", "http_user_agent": "curl/8.4.0"}
+{"remote_addr": "10.0.0.2", "time_local": "13/Dec/2026:08:03:00 +0700", "request": "GET /old HTTP/1.1", "status": 301, "body_bytes_sent": 0, "http_referer": "-", "http_user_agent": "Mozilla/5.0 (compatible; Bot/1.0)"}
+{"time_local": "13/Dec/2026:08:04:00 +0700", "request": "GET /x HTTP/1.1", "status": 200, "body_bytes_sent": 1}
+{"remote_addr": "10.0.0.5", "time_local": "13/Dec/2026:08:05:00 +0700", "request": "GET /search?q=test HTTP/1.1", "status": 200, "body_bytes_sent": 900, "http_referer": "-", "http_user_agent": "Mozilla/5.0 (X11; Linux x86_64)"}
+{"remote_addr": "10.0.0.3", "time_local": "12/Dec/2026:11:10:00 +0700", "request": "GET /admin HTTP/1.1", "status": 403, "body_bytes_sent": 162, "http_referer": "-", "http_user_agent": "Mozilla/5.0 (compatible; Bot/1.0)"}
+{"remote_addr": "10.0.0.4", "time_local": "12/Dec/2026:11:20:00 +0700", "request": "GET /health HTTP/1.1", "status": 200, "body_bytes_sent": 2, "http_referer": "-", "http_user_agent": "Mozilla/5.0 (compatible; Bot/1.0)"}
+{"remote_addr": "10.0.0.6", "time_local": "13/Dec/2026:20:00:00 +0700", "request": "GET /missing?a=1 HTTP/1.1", "status": 404, "body_bytes_sent": 162, "http_referer": "-", "http_user_agent": "curl/8.4.0"}
+{"remote_addr": "10.0.0.7", "time_local": "13/Dec/2026:20:05:00 +0700", "request": "GET / HTTP/1.1", "status": 200, "body_bytes_sent": "-", "http_referer": "-", "http_user_agent": "curl/8.4.0"}"#
+}
+
+test "absolute: fixture ตรงกับค่าที่คำนวณด้วยมือ" {
+    let s = summarize(fixture_text())
+    // บรรทัดขาด field 4 บรรทัดถูกข้าม → เหลือ 20
+    assert total_hits(s) == 20
+    assert s.hits.len() == 2
+    assert cnt(s.hits, "12/Dec/2026") == 10
+    assert cnt(s.hits, "13/Dec/2026") == 10
+
+    // status code รายวัน
+    assert cnt(s.codes, "12/Dec/2026\t200") == 4
+    assert cnt(s.codes, "12/Dec/2026\t403") == 2
+    assert cnt(s.codes, "12/Dec/2026\t502") == 1
+    assert cnt(s.codes, "13/Dec/2026\t200") == 6
+    assert cnt(s.codes, "13/Dec/2026\t404") == 2
+
+    // กลุ่ม 2xx/3xx/4xx/5xx
+    assert cnt(s.groups, "12/Dec/2026\t2xx") == 4
+    assert cnt(s.groups, "12/Dec/2026\t3xx") == 1
+    assert cnt(s.groups, "12/Dec/2026\t4xx") == 3
+    assert cnt(s.groups, "12/Dec/2026\t5xx") == 2
+    assert cnt(s.groups, "13/Dec/2026\t2xx") == 6
+    assert cnt(s.groups, "13/Dec/2026\t4xx") == 2
+
+    // paths ตัด query string แล้ว
+    assert cnt(s.paths, "12/Dec/2026\t/api/users") == 3
+    assert cnt(s.paths, "12/Dec/2026\t/health") == 2
+    assert cnt(s.paths, "13/Dec/2026\t/search") == 3
+    assert cnt(s.paths, "13/Dec/2026\t/missing") == 2
+    assert !s.paths.contains("12/Dec/2026\t/api/users?page=2")
+    assert !s.paths.contains("13/Dec/2026\t/search?q=blood")
+
+    // remote_addr
+    assert cnt(s.addrs, "12/Dec/2026\t10.0.0.1") == 3
+    assert cnt(s.addrs, "13/Dec/2026\t10.0.0.5") == 4
+
+    // top paths: เรียงตาม count, เท่ากันให้ที่มาก่อนใน log ชนะ (/health มาก่อน /admin)
+    let tp = top_n_day(s.paths, "12/Dec/2026\t", 3)
+    assert tp[0] == "/api/users"
+    assert tp[1] == "/health"
+    assert tp[2] == "/admin"
+
+    // top remote_addr วันที่ 13: .5 เยอะสุด, คู่ 2 ครั้ง .1 มาก่อน .6
+    let ta = top_n_day(s.addrs, "13/Dec/2026\t", 2)
+    assert ta[0] == "10.0.0.5"
+    assert ta[1] == "10.0.0.1"
+}
+
+test "property: สรุปของ log รวม เท่ากับ รวมสรุปของ log แยก" {
+    // ครบทุกจุดตัด: ตัดบรรทัดที่ k แล้ว split เป็นสองส่วน ต้อง merge กลับได้เท่าเดิม
+    let lines = fixture_text().lines()
+    let n = lines.len()
+    let k: u64 = 0
+    while k <= n {
+        let a = std.text.join(lines.slice(0, k), "\n")
+        let b = std.text.join(lines.slice(k, n), "\n")
+        let whole = summarize("${a}\n${b}")
+        let parts = merge(summarize(a), summarize(b))
+        assert summaries_equal(whole, parts)
+        k += 1
+    }
+}
+
+test "differential: เทียบกับ reference implementation แบบ naive line-by-line" {
+    let fast = summarize(fixture_text())
+    let slow = naive_summarize(fixture_text())
+    assert summaries_equal(fast, slow)
+
+    // top-N ต้องได้ลำดับเดียวกันด้วย (tie-break ตามลำดับใน log เหมือนกัน)
+    let f1 = top_n_day(fast.paths, "12/Dec/2026\t", 3)
+    let s1 = top_n_day(slow.paths, "12/Dec/2026\t", 3)
+    assert f1.len() == s1.len()
+    assert f1[0] == s1[0]
+    assert f1[1] == s1[1]
+    assert f1[2] == s1[2]
+
+    let f2 = top_n_day(fast.addrs, "13/Dec/2026\t", 2)
+    let s2 = top_n_day(slow.addrs, "13/Dec/2026\t", 2)
+    assert f2.len() == s2.len()
+    assert f2[0] == s2[0]
+    assert f2[1] == s2[1]
+}
+
+test "render: text table ออกมาครบตาม format" {
+    let out = render(summarize(fixture_text()))
+    assert out.contains("day          hits  2xx  3xx  4xx  5xx  other")
+    assert out.contains("12/Dec/2026   10")
+    assert out.contains("13/Dec/2026   10")
+    assert out.contains("== 12/Dec/2026 ==  hits: 10")
+    assert out.contains("   3   /api/users")
+    assert out.contains("   4   10.0.0.5")
+}

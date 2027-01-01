@@ -1,0 +1,314 @@
+namespace typo_scan
+
+// ---------------------------------------------------------------------------
+// fixture contents — mirror แบบ byte-for-byte ของ fixtures/* (ตรวจด้วย tmp/mirror_check.py)
+// ---------------------------------------------------------------------------
+
+pub fn fixture_basics() -> str { "บรรทัดแรก สหรัป อยู่กลางบรรทัด\n(สหรัป)-[โอกาศ] ติดเครื่องหมาย\nที่สุก อยู่ต้นบรรทัด\nท้ายบรรทัดมี หนักสือ\n" }
+pub fn fixture_embedded() -> str { "ในสหรัปได้ ไม่จับเพราะติดอักษรไทย\nหมู่บ้านสหรัปไท ต้องไม่ขึ้นตาราง\nความผิดพลาด และไม่ใช่คำผิดในตาราง\nไปสหรัป มาสหรัป ก็ไม่จับ\n" }
+pub fn fixture_edges() -> str { "คำผิด กลาง คำผิด ท้าย คำผิด\nxสหรัปyติดอักษรละตินก็จับ\nสุข ที่สุก สุข\n" }
+pub fn fixture_clean() -> str { "เอกสารนี้สะอาด ไม่มีคำสะกดผิด\nอ่านได้สบายใจ ไม่ต้องแก้ไข\n" }
+pub fn fixture_deep() -> str { "ลึกหน่อย สหรัป ยังเจอ\n" }
+pub fn fixture_crlf() -> str { "เจอ สหรัป ในไฟล์ CRLF\r\nที่นี่ ไม่มีอะไร\r\n(โอกาศ) อยู่บรรทัดสาม\r\n" }
+pub fn fixture_wordlist() -> str { "# thai-typos — sample wordlist (รูปแบบเดียวกับ ~/.hermes/thai-typos.txt)\n# คำผิด<TAB>คำที่ถูก · ไม่มี TAB = แจ้งอย่างเดียว · บรรทัดขึ้นต้น # = comment\n\nสหรัป\tสหรัฐ\nโอกาศ\tโอกาส\nที่สุก\tที่สุด\nหนักสือ\tหนังสือ\nเศษฐกิจ\tเศรษฐกิจ\nปะมาณ\tประมาณ\nเดียวนี้\tเดี๋ยวนี้\nคำผิด\n" }
+pub fn fixture_hostile() -> str { "# comment แรก\nสหรัป\tสหรัฐ\tเม็ดที่สอง\n\n   \nทำผิด\t\tfix\tmore\nตั้งใจ่\nงั้น\t\n\tแนะนำอย่างเดียว\n# ปิดท้าย\n" }
+
+// ---------------------------------------------------------------------------
+// reference matcher — เทคนิค byte-level คนละสายกับ scan.blood (decode_char + matches_at):
+// เดินตำแหน่งด้วย lead width ของ UTF-8, เทียบ needle ทีละไบต์, เช็ค boundary
+// จาก bit pattern ของไบต์ไทย (E0 B8/B9), นับคอลัมน์ด้วยไบต์หัวตัวอักษร
+// ---------------------------------------------------------------------------
+
+priv fn is_cont(b: u8) -> bool {
+    b >= 128 && b < 192
+}
+
+priv fn lead_width(b: u8) -> u64 {
+    if b < 128 {
+        1
+    } else if b < 224 {
+        2
+    } else if b < 240 {
+        3
+    } else {
+        4
+    }
+}
+
+priv fn thai_bytes(line: str, start: u64, width: u64) -> bool {
+    if width != 3 {
+        return false
+    }
+    if line.byte(start) != 224 {
+        return false
+    }
+    let b1 = line.byte(start + 1)
+    b1 == 184 || b1 == 185
+}
+
+priv fn prev_start(line: str, pos: u64) -> u64 {
+    let i = pos - 1
+    while i > 0 && is_cont(line.byte(i)) {
+        i -= 1
+    }
+    i
+}
+
+priv fn ref_col(line: str, pos: u64) -> u64 {
+    let c: u64 = 1
+    let i: u64 = 0
+    while i < pos {
+        if !is_cont(line.byte(i)) {
+            c += 1
+        }
+        i += 1
+    }
+    c
+}
+
+priv fn bytes_eq(line: str, at: u64, w: str) -> bool {
+    if line.len() < at + w.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < w.len() {
+        if line.byte(at + i) != w.byte(i) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn ref_scan_text(path: str, text: str, entries: Vec<Entry>) -> Vec<Finding> {
+    let out = Vec.new<Finding>()
+    let lines = text.lines()
+    let li: u64 = 0
+    while li < lines.len() {
+        let line = lines[li]
+        let pos: u64 = 0
+        while pos < line.len() {
+            let i: u64 = 0
+            while i < entries.len() {
+                let e = entries[i]
+                let w = e.wrong
+                if !w.is_empty() && bytes_eq(line, pos, w) {
+                    let end = pos + w.len()
+                    let before_ok = true
+                    if pos > 0 {
+                        let ps = prev_start(line, pos)
+                        if thai_bytes(line, ps, pos - ps) {
+                            before_ok = false
+                        }
+                    }
+                    let after_ok = true
+                    if end < line.len() {
+                        let wdt = lead_width(line.byte(end))
+                        if thai_bytes(line, end, wdt) {
+                            after_ok = false
+                        }
+                    }
+                    if before_ok && after_ok {
+                        out.push(Finding { file: path.clone(), line: li + 1, col: ref_col(line, pos), found: w.clone(), suggestion: e.suggestion.clone() })
+                    }
+                }
+                i += 1
+            }
+            pos += lead_width(line.byte(pos))
+        }
+        li += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// escape pins — ถ้า escape ในภาษาไม่ใช่ control byte จริง ตาราง TSV จะพัง
+// ---------------------------------------------------------------------------
+
+test "escape sequences are real control bytes" {
+    assert "\t".len() == 1
+    assert "\t".byte(0) == 9
+    assert "\n".len() == 1
+    assert "\n".byte(0) == 10
+    assert "\r".len() == 1
+    assert "\r".byte(0) == 13
+}
+
+test "is_thai covers exactly U+0E00-U+0E7F" {
+    assert is_thai(3584)
+    assert is_thai(3647)
+    assert !is_thai(3583)
+    assert !is_thai(3648)
+    assert !is_thai(65)
+    assert !is_thai(32)
+}
+
+// ---------------------------------------------------------------------------
+// absolute assertions — ค่าคาดหวังมาจาก Python reference (tmp/xcheck.py) ที่คิดแยกต่างหาก
+// ---------------------------------------------------------------------------
+
+test "absolute: single match at known column" {
+    let es = parse_wordlist("สหรัป\tสหรัฐ\n")
+    let rows = render_findings(scan_text("t.md", "กข สหรัป", es))
+    assert rows == "t.md\t1\t4\tสหรัป\tสหรัฐ\n"
+}
+
+test "absolute: line start and end of line" {
+    let es = parse_wordlist("สหรัป\tสหรัฐ\n")
+    assert render_findings(scan_text("t.md", "สหรัป", es)) == "t.md\t1\t1\tสหรัป\tสหรัฐ\n"
+    assert render_findings(scan_text("t.md", "ไป สหรัป", es)) == "t.md\t1\t4\tสหรัป\tสหรัฐ\n"
+    assert render_findings(scan_text("t.md", "บรรทัดหนึ่ง\nไป สหรัป", es)) == "t.md\t2\t4\tสหรัป\tสหรัฐ\n"
+}
+
+test "absolute: multiple matches on one line" {
+    let es = parse_wordlist("สหรัป\tสหรัฐ\n")
+    let rows = render_findings(scan_text("t.md", "สหรัป และ สหรัป", es))
+    assert rows == "t.md\t1\t1\tสหรัป\tสหรัฐ\nt.md\t1\t11\tสหรัป\tสหรัฐ\n"
+}
+
+test "absolute: dashes and brackets do not block matches" {
+    let es = parse_wordlist("สหรัป\tสหรัฐ\nโอกาศ\tโอกาส\n")
+    let rows = render_findings(scan_text("t.md", "(สหรัป)-[โอกาศ]", es))
+    assert rows == "t.md\t1\t2\tสหรัป\tสหรัฐ\nt.md\t1\t10\tโอกาศ\tโอกาส\n"
+}
+
+test "absolute: CRLF line endings keep line numbers" {
+    let es = parse_wordlist("สหรัป\tสหรัฐ\nโอกาศ\tโอกาส\n")
+    let rows = render_findings(scan_text("t.md", "กข สหรัป\r\nที่นี่\r\n(โอกาศ)\r\n", es))
+    assert rows == "t.md\t1\t4\tสหรัป\tสหรัฐ\nt.md\t3\t2\tโอกาศ\tโอกาส\n"
+}
+
+test "absolute: overlapping matches reported at every position" {
+    let es = parse_wordlist("aa\n")
+    let rows = render_findings(scan_text("t.md", "aa aa aaa", es))
+    assert rows == "t.md\t1\t1\taa\t\nt.md\t1\t4\taa\t\nt.md\t1\t7\taa\t\nt.md\t1\t8\taa\t\n"
+}
+
+test "absolute: two entries at the same position keep entry order" {
+    let es = parse_wordlist("aa\naab\n")
+    let rows = render_findings(scan_text("t.md", "xaab", es))
+    assert rows == "t.md\t1\t2\taa\t\nt.md\t1\t2\taab\t\n"
+}
+
+test "absolute: mixed suggestions and no-suggestion rows" {
+    let es = parse_wordlist("สหรัป\tสหรัฐ\nผิด\naa\n")
+    let rows = render_findings(scan_text("t.md", "ใน สหรัป ได้ และ aa(ผิด)\r\n", es))
+    assert rows == "t.md\t1\t4\tสหรัป\tสหรัฐ\nt.md\t1\t18\taa\t\nt.md\t1\t21\tผิด\t\n"
+}
+
+// ---------------------------------------------------------------------------
+// fixture files — เนื้อหา mirror fixtures/*.md แล้วตรึงผลลัพธ์รายบรรทัด
+// ---------------------------------------------------------------------------
+
+test "fixture basics.md finds 5 typos at exact rows" {
+    let es = parse_wordlist(fixture_wordlist())
+    let rows = render_findings(scan_text("fixtures/basics.md", fixture_basics(), es))
+    assert rows == "fixtures/basics.md\t1\t11\tสหรัป\tสหรัฐ\nfixtures/basics.md\t2\t2\tสหรัป\tสหรัฐ\nfixtures/basics.md\t2\t10\tโอกาศ\tโอกาส\nfixtures/basics.md\t3\t1\tที่สุก\tที่สุด\nfixtures/basics.md\t4\t14\tหนักสือ\tหนังสือ\n"
+    assert render_summary(scan_text("fixtures/basics.md", fixture_basics(), es)) == "พบ 5 คำผิด ใน 1 ไฟล์\n"
+}
+
+test "fixture edges.md finds 5 typos at exact rows" {
+    let es = parse_wordlist(fixture_wordlist())
+    let rows = render_findings(scan_text("fixtures/edges.md", fixture_edges(), es))
+    assert rows == "fixtures/edges.md\t1\t1\tคำผิด\t\nfixtures/edges.md\t1\t12\tคำผิด\t\nfixtures/edges.md\t1\t23\tคำผิด\t\nfixtures/edges.md\t2\t2\tสหรัป\tสหรัฐ\nfixtures/edges.md\t3\t5\tที่สุก\tที่สุด\n"
+}
+
+test "fixture crlf.md finds typos on lines 1 and 3" {
+    let es = parse_wordlist(fixture_wordlist())
+    let rows = render_findings(scan_text("fixtures/crlf.md", fixture_crlf(), es))
+    assert rows == "fixtures/crlf.md\t1\t5\tสหรัป\tสหรัฐ\nfixtures/crlf.md\t3\t2\tโอกาศ\tโอกาส\n"
+}
+
+test "fixture notes/deep.md finds the nested typo" {
+    let es = parse_wordlist(fixture_wordlist())
+    let rows = render_findings(scan_text("fixtures/notes/deep.md", fixture_deep(), es))
+    assert rows == "fixtures/notes/deep.md\t1\t10\tสหรัป\tสหรัฐ\n"
+}
+
+test "fixture embedded.md and clean.md are clean" {
+    let es = parse_wordlist(fixture_wordlist())
+    assert scan_text("fixtures/embedded.md", fixture_embedded(), es).len() == 0
+    assert scan_text("fixtures/clean.md", fixture_clean(), es).len() == 0
+}
+
+// ---------------------------------------------------------------------------
+// evasion — คำผิดซ้อนในคำไทยใหญ่ ห้ามจับ; ติดอักขระ non-Thai ให้จับ
+// ---------------------------------------------------------------------------
+
+test "evasion: typo embedded in a bigger Thai word is not matched" {
+    let es = parse_wordlist("สหรัป\tสหรัฐ\n")
+    assert scan_text("t.md", "ในสหรัปได้", es).len() == 0
+    assert scan_text("t.md", "หมู่บ้านสหรัปไท", es).len() == 0
+    assert scan_text("t.md", "ไปสหรัป", es).len() == 0
+    assert scan_text("t.md", "สหรัปไป", es).len() == 0
+    let es2 = parse_wordlist("ผิด\n")
+    assert scan_text("t.md", "ความผิดพลาด", es2).len() == 0
+}
+
+test "evasion: non-Thai neighbours still match" {
+    let es = parse_wordlist("สหรัป\tสหรัฐ\n")
+    assert scan_text("t.md", "xสหรัป", es).len() == 1
+    assert scan_text("t.md", "สหรัป!", es).len() == 1
+    assert scan_text("t.md", "-สหรัป-", es).len() == 1
+}
+
+test "evasion: no match across line boundary" {
+    let es = parse_wordlist("ab\n")
+    assert scan_text("t.md", "a\nb", es).len() == 0
+}
+
+// ---------------------------------------------------------------------------
+// batch: ไฟล์ UTF-8 เสีย -> report error ไม่ crash, ไฟล์อื่นสแกนต่อ
+// ---------------------------------------------------------------------------
+
+test "decode_utf8 maps bad bytes to .None without failing" {
+    let ok = decode_utf8(std.bytes.of_str("สวัสดี"))
+    let got = match ok { .Some(s) => s.clone(), .None => "<none>" }
+    assert got == "สวัสดี"
+    let bad = Vec.new<u8>()
+    let x: u8 = 255
+    bad.push(x)
+    bad.push(65)
+    let tag = match decode_utf8(bad) { .Some(s) => s.clone(), .None => "<none>" }
+    assert tag == "<none>"
+}
+
+test "scan_batch: invalid UTF-8 file reported, other files still scanned" {
+    let good = std.bytes.of_str("เจอ สหรัป\n")
+    let bad = Vec.new<u8>()
+    let x: u8 = 255
+    bad.push(x)
+    bad.push(65)
+    let files = Vec.new<RawFile>()
+    files.push(RawFile { path: "good.md", bytes: good })
+    files.push(RawFile { path: "bad.md", bytes: bad })
+    let es = parse_wordlist("สหรัป\tสหรัฐ\n")
+    let r = scan_batch(files, es)
+    assert r.findings.len() == 1
+    assert r.findings[0].file == "good.md"
+    assert r.findings[0].col == 5
+    assert r.errors.len() == 1
+    assert r.errors[0] == "file is not valid UTF-8: bad.md"
+}
+
+// ---------------------------------------------------------------------------
+// differential — เทียบ scanner หลักกับ reference คนละเทคนิค (byte-level)
+// ---------------------------------------------------------------------------
+
+test "differential: byte-technique reference agrees with the scanner" {
+    let es = parse_wordlist("สหรัป\tสหรัฐ\nผิด\naa\n")
+    let texts = Vec.new<str>()
+    texts.push("ใน สหรัป ได้ และ aa(ผิด)\r\n")
+    texts.push("ในสหรัปได้ หมู่บ้านสหรัปไท xสหรัปy")
+    texts.push("ผิด ในความผิดพลาด และผิด")
+    texts.push("aa aa aaa")
+    texts.push("บรรทัดแรก\r\nบรรทัดสอง สหรัป\r\n")
+    texts.push(" สหรัป ")
+    texts.push("(ผิด)-[สหรัป] ผิด สหรัป")
+    texts.push("")
+    for t in texts {
+        let a = render_findings(scan_text("t.md", t, es))
+        let b = render_findings(ref_scan_text("t.md", t, es))
+        assert a == b
+    }
+}

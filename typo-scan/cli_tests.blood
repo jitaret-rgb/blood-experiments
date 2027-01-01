@@ -1,0 +1,113 @@
+namespace typo_scan
+
+// ---------------------------------------------------------------------------
+// wordlist parsing
+// ---------------------------------------------------------------------------
+
+test "wordlist: fixture format parses to 8 entries" {
+    let es = parse_wordlist(fixture_wordlist())
+    assert es.len() == 8
+    assert es[0].wrong == "สหรัป"
+    assert es[0].suggestion == "สหรัฐ"
+    assert es[7].wrong == "คำผิด"
+    assert es[7].suggestion == ""
+}
+
+test "wordlist: hostile lines (TAB 2, empty lines, comments, empty suggestion)" {
+    let es = parse_wordlist(fixture_hostile())
+    assert es.len() == 4
+    assert es[0].wrong == "สหรัป"
+    assert es[0].suggestion == "สหรัฐ เม็ดที่สอง"
+    assert es[1].wrong == "ทำผิด"
+    assert es[1].suggestion == "fix more"
+    assert es[2].wrong == "ตั้งใจ่"
+    assert es[2].suggestion == ""
+    assert es[3].wrong == "งั้น"
+    assert es[3].suggestion == ""
+}
+
+test "wordlist: line starting with TAB has no wrong word -> skipped" {
+    let es = parse_wordlist("\tแนะนำอย่างเดียว\n")
+    assert es.len() == 0
+}
+
+test "wordlist: whitespace-only and empty text parse to nothing" {
+    assert parse_wordlist("").len() == 0
+    assert parse_wordlist("\n\n   \n\t\n").len() == 0
+}
+
+test "wordlist: internal spaces of the wrong word are kept" {
+    let es = parse_wordlist("คำ ผิด\tsug\n")
+    assert es.len() == 1
+    assert es[0].wrong == "คำ ผิด"
+    assert es[0].suggestion == "sug"
+}
+
+// ---------------------------------------------------------------------------
+// argument parsing
+// ---------------------------------------------------------------------------
+
+test "parse_args: --wordlist flag and positional paths" {
+    let a = Vec.new<str>()
+    a.push("--wordlist")
+    a.push("wl.txt")
+    a.push("docs")
+    a.push("README.md")
+    let c = parse_args(a)
+    assert c.err == ""
+    assert !c.help
+    assert c.paths.len() == 2
+    assert c.paths[0] == "docs"
+    assert c.paths[1] == "README.md"
+    let got = match c.wordlist { .Some(s) => s.clone(), .None => "<none>" }
+    assert got == "wl.txt"
+}
+
+test "parse_args: missing wordlist value and unknown options" {
+    let b = Vec.new<str>()
+    b.push("--wordlist")
+    let c2 = parse_args(b)
+    assert c2.err == "--wordlist needs a file argument"
+    let d = Vec.new<str>()
+    d.push("--frobnicate")
+    d.push("x.md")
+    let c3 = parse_args(d)
+    assert c3.err == "unknown option: --frobnicate"
+    let e = Vec.new<str>()
+    let c4 = parse_args(e)
+    assert c4.err == "no input paths"
+}
+
+test "parse_args: --help wins and needs no path" {
+    let a = Vec.new<str>()
+    a.push("--help")
+    let c = parse_args(a)
+    assert c.help
+    assert c.err == ""
+    let b = Vec.new<str>()
+    b.push("-h")
+    assert parse_args(b).help
+}
+
+// ---------------------------------------------------------------------------
+// rendering + exit codes
+// ---------------------------------------------------------------------------
+
+test "render: TSV rows and Thai summary" {
+    let fs = Vec.new<Finding>()
+    fs.push(Finding { file: "a.md", line: 1, col: 4, found: "สหรัป", suggestion: "สหรัฐ" })
+    fs.push(Finding { file: "a.md", line: 2, col: 1, found: "คำผิด", suggestion: "" })
+    fs.push(Finding { file: "b.md", line: 9, col: 3, found: "โอกาศ", suggestion: "โอกาส" })
+    assert render_findings(fs) == "a.md\t1\t4\tสหรัป\tสหรัฐ\na.md\t2\t1\tคำผิด\t\nb.md\t9\t3\tโอกาศ\tโอกาส\n"
+    assert render_summary(fs) == "พบ 3 คำผิด ใน 2 ไฟล์\n"
+    let none = Vec.new<Finding>()
+    assert render_findings(none) == ""
+    assert render_summary(none) == "พบ 0 คำผิด ใน 0 ไฟล์\n"
+}
+
+test "exit codes: 0 clean, 1 typos, 2 errors win" {
+    assert exit_code(0, 0) == 0
+    assert exit_code(5, 0) == 1
+    assert exit_code(0, 2) == 2
+    assert exit_code(5, 2) == 2
+}

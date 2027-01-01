@@ -1,0 +1,105 @@
+namespace typo_scan
+
+priv fn usage_text() -> str {
+    "usage: typo-scan [--wordlist FILE] <path>...\n"
+}
+
+priv fn load_wordlist(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let b: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    match b {
+        .None => {
+            std.sys.Stdio.eprintln("typo-scan: cannot read wordlist: $path")
+            .None
+        },
+        .Some(bytes) => {
+            let t = decode_utf8(bytes)
+            if t is .None {
+                std.sys.Stdio.eprintln("typo-scan: wordlist is not valid UTF-8: $path")
+            }
+            t
+        },
+    }
+}
+
+/// เก็บไฟล์ .md (recursive) จาก path เดียว — เฉพาะ File ที่ลงท้าย .md และ Dir ที่ไม่ใช่ dot-dir
+priv fn collect_md(path: str, mut files: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(path)?
+    if st.kind == std.sys.FileKind.Dir {
+        let entries = std.sys.Fs.list(path)?
+        for e in entries {
+            if e.name.starts_with(".") { continue }
+            let sub = std.path.join(path, e.name)
+            if e.kind == std.sys.FileKind.Dir {
+                collect_md(sub, mut files)?
+            } else if e.kind == std.sys.FileKind.File && e.name.ends_with(".md") {
+                files.push(sub)
+            }
+        }
+    } else if st.kind == std.sys.FileKind.File && path.ends_with(".md") {
+        files.push(path.clone())
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let args = std.os.args()
+        let cli = parse_args(args)
+        if cli.help {
+            std.sys.Stdio.write_out(usage_text())?
+            return 0
+        }
+        if !cli.err.is_empty() {
+            std.sys.Stdio.eprintln("typo-scan: ${cli.err}")
+            std.sys.Stdio.eprintln(usage_text())
+            return 2
+        }
+
+        // default wordlist = ~/.hermes/thai-typos.txt (งาน deploy บน host)
+        let wl_path = ""
+        if cli.wordlist is .Some(p) {
+            wl_path = p.clone()
+        } else {
+            let home = std.sys.Env.var("HOME")
+            if home is .Some(h) {
+                wl_path = std.path.join(h, ".hermes/thai-typos.txt")
+            } else {
+                std.sys.Stdio.eprintln("typo-scan: cannot find home directory; pass --wordlist FILE")
+                return 2
+            }
+        }
+        let .Some(wl_text) = load_wordlist(wl_path) else { return 2 }
+        let entries = parse_wordlist(wl_text)
+
+        // collect
+        let collected = Vec.new<str>()
+        let read_errors = Vec.new<str>()
+        for p in cli.paths {
+            let ok = try { collect_md(p, mut collected)?; true } catch { std.sys.IoError { .. } => false }
+            if !ok {
+                read_errors.push("cannot access path: $p")
+            }
+        }
+        collected.sort()
+
+        let raws = Vec.new<RawFile>()
+        for p in collected {
+            let b: Option<Vec<u8>> = try std.sys.Fs.read(p)
+            match b {
+                .Some(bytes) => raws.push(RawFile { path: p.clone(), bytes: bytes }),
+                .None => read_errors.push("cannot read file: $p"),
+            }
+        }
+
+        let report = scan_batch(raws, entries)
+        for e in read_errors {
+            report.errors.push(e.clone())
+        }
+
+        std.sys.Stdio.write_out(render_findings(report.findings))?
+        std.sys.Stdio.write_out(render_summary(report.findings))?
+        for e in report.errors {
+            std.sys.Stdio.eprintln("typo-scan: $e")
+        }
+        exit_code(report.findings.len(), report.errors.len())
+    }
+}
