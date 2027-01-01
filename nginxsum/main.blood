@@ -538,6 +538,47 @@ test "edge: ทุกบรรทัด invalid → render ไม่พัง + 
     assert summaries_equal(s, naive_summarize(bad))
 }
 
+// ---- e2e: อ่านไฟล์จริง `sample.jsonl` ผ่าน std.sys.Fs.read_text → summarize ----
+// ข้อจำกัด: under `--engine vm` ทั้ง SystemFs (disk จริง) และ stateful layers (MemFs/SimFs)
+// ถูกปฏิเสธเป็น host effects — test นี้ต้องรันด้วย engine native (ต้องมี clang) เท่านั้น
+// (custom pure layer ทางเลือกถูกทิ้ง: std.sys.Fs บังคับ 42 required ops เต็ม interface)
+
+test "e2e: Fs.read_text → summarize → ค่าตรงกับที่นับด้วยมือ (sample.jsonl)" {
+    provide { std.sys.SystemFs } {
+        // production path: std.sys.Fs.read_text → summarize (เหมือน main)
+        let text = std.sys.Fs.read_text("sample.jsonl")?
+        let s = summarize(text)
+
+        // 2 วัน, วันละ 10 hits (บรรทัดขาด field 4 บรรทัดถูกข้าม)
+        assert s.hits.len() == 2
+        assert total_hits(s) == 20
+        assert cnt(s.hits, "12/Dec/2026") == 10
+        assert cnt(s.hits, "13/Dec/2026") == 10
+
+        // status codes รายวัน (นับมือจาก sample.jsonl)
+        assert cnt(s.codes, "12/Dec/2026\t200") == 4
+        assert cnt(s.codes, "12/Dec/2026\t301") == 1
+        assert cnt(s.codes, "12/Dec/2026\t403") == 2
+        assert cnt(s.codes, "12/Dec/2026\t404") == 1
+        assert cnt(s.codes, "12/Dec/2026\t500") == 1
+        assert cnt(s.codes, "12/Dec/2026\t502") == 1
+        assert cnt(s.codes, "13/Dec/2026\t200") == 6
+        assert cnt(s.codes, "13/Dec/2026\t301") == 1
+        assert cnt(s.codes, "13/Dec/2026\t404") == 2
+        assert cnt(s.codes, "13/Dec/2026\t500") == 1
+
+        // top paths + tie-break: มาก→น้อย, เท่ากันให้ที่มาก่อนใน log ชนะ
+        let tp = top_n_day(s.paths, "12/Dec/2026\t", 3)
+        assert tp[0] == "/api/users"
+        assert tp[1] == "/health"
+        assert tp[2] == "/admin"
+        let tp2 = top_n_day(s.paths, "13/Dec/2026\t", 3)
+        assert tp2[0] == "/search"
+        assert tp2[1] == "/"
+        assert tp2[2] == "/missing"
+    }
+}
+
 test "edge: path มี UTF-8 → slice ที่ char boundary + นับเป็นอักขระ ไม่ใช่ไบต์" {
     let line = r#"{"remote_addr": "10.0.0.1", "time_local": "12/Dec/2026:10:00:00 +0700", "request": "GET /files/ไฟล์/เอกสาร?x=1 HTTP/1.1", "status": 200, "body_bytes_sent": 5}"#
     let s = summarize(line)
