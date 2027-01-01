@@ -14,20 +14,31 @@ struct Rec {
 
 // ---- parse: ดึง field จากบรรทัด JSON ด้วย find (แบบ logsum) ----
 
-fn field_str(line: str, key: str) -> str fails { NotFound } {
-    let pat = "\"$key\": \""
+// ดึงค่า value ของ `"key"` จากบรรทัด JSON — รองรับทั้ง pretty และ compact:
+// ค้น `"key":` แล้วข้าม whitespace หลัง ':' อัตโนมัติ (ทั้ง `"k": v` และ `"k":v`)
+// ค่า string จะถูกตัด quote ออก, ค่า bare (ตัวเลข) จะอ่านถึง ',' หรือ '}'
+fn field_value(line: str, key: str) -> str fails { NotFound } {
+    let pat = "\"$key\":"
     let start = line.find(pat)? + pat.len()
-    let rest = line[start..]
-    rest[..rest.find("\"")?].clone()
+    let v = line[start..].trim()
+    if v.starts_with("\"") {
+        let inner = v[1..]
+        inner[..inner.find("\"")?].clone()
+    } else {
+        // ตัวเลขจบด้วย ',' หรือ '}' — ถ้าไม่มีทั้งคู่ (ค่าสุดท้ายก่อนจบบรรทัด) ใช้ความยาวแทน
+        let end = v.find(",") ?? (v.find("}") ?? v.len())
+        v[..end].trim().clone()
+    }
+}
+
+fn field_str(line: str, key: str) -> str fails { NotFound } {
+    field_value(line, key)?
 }
 
 fn field_num(line: str, key: str) -> u64 fails { NotFound, std.Malformed, std.Overflow } {
-    let pat = "\"$key\": "
-    let start = line.find(pat)? + pat.len()
-    let rest = line[start..]
-    // ตัวเลขจบด้วย ',' หรือ '}' — ถ้าไม่มีทั้งคู่ (ค่าสุดท้ายก่อนจบบรรทัด) ใช้ความยาวแทน
-    let end = rest.find(",") ?? (rest.find("}") ?? rest.len())
-    std.num.parse_u64(rest[..end].clone())?
+    // รองรับทั้ง "status": 200 (number) และ "status": "200" (string) — field_value ตัด quote ให้แล้ว
+    let raw = field_value(line, key)?
+    std.num.parse_u64(raw)?
 }
 
 // "12/Dec/2026:10:00:00 +0700" → "12/Dec/2026"
@@ -140,8 +151,13 @@ fn maps_equal(x: Map<str, u64>, y: Map<str, u64>) -> bool {
     if x.len() != y.len() { return false }
     let ok = true
     x.for_each { k, v =>
-        if !y.contains(k) { ok = false }
-        else if y.lookup(k).unwrap_or(0u64) != v { ok = false }
+        // ใช้ lookup ครั้งเดียว (เลี่ยง double probe: contains แล้วค่อย lookup ซ้ำ)
+        let yv = y.lookup(k)
+        if yv is .Some(w) {
+            if w != v { ok = false }
+        } else {
+            ok = false
+        }
     }
     ok
 }
@@ -201,32 +217,48 @@ fn naive_summarize(text: str) -> Summary {
         let has_req = false
         let has_addr = false
         let has_code = false
-        for chunk in line.split(", ") {
+        // ตัดบรรทัดที่ ',' แล้วอ่าน "key": value จากแต่ละ chunk — ข้าม whitespace หลัง ':' และ ','
+        // เพื่อรองรับทั้ง pretty (`"k": v, "k2": v2`) และ compact (`"k":v,"k2":v2`)
+        for chunk in line.split(",") {
             let t1 = chunk.trim()
             let t2 = if t1.starts_with("{") { t1[1..].clone() } else { t1.clone() }
             let t3 = if t2.ends_with("}") { t2[..t2.len() - 1].clone() } else { t2.clone() }
-            let sp = t3.find("\": ") ?? 0
-            if sp == 0 { continue }
-            let key = t3[1..sp].clone()
-            let v1 = t3[sp + 3..].clone()
-            let v2 = if v1.starts_with("\"") { v1[1..].clone() } else { v1.clone() }
-            let v3 = if v2.ends_with("\"") { v2[..v2.len() - 1].clone() } else { v2.clone() }
+            let t4 = t3.trim()
+            if t4.is_empty() { continue }
+            if !t4.starts_with("\"") { continue }
+            let aq = t4[1..]
+            let kend = aq.find("\"") ?? 0
+            if kend == 0 { continue }
+            let key = aq[..kend].clone()
+            let rest = aq[kend + 1..]
+            let ci = rest.find(":") ?? 0
+            let v1 = rest[ci + 1..].trim()
+            let val = if v1.starts_with("\"") {
+                let inner = v1[1..]
+                inner[..(inner.find("\"") ?? 0)].clone()
+            } else {
+                v1[..(v1.find("}") ?? v1.len())].trim().clone()
+            }
             if key == "time_local" {
-                day = v3.split(":").get_cloned(0).unwrap_or("")
+                day = val.split(":").get_cloned(0).unwrap_or("")
                 has_day = true
             } else if key == "request" {
-                let url = v3.split(" ").get_cloned(1).unwrap_or("")
-                let q = url.find("?") ?? url.len()
-                path = url[..q].clone()
-                has_req = true
+                // "request": "-" (หรือไม่มี token method/url) → ปล่อย has_req = false → ข้ามบรรทัด
+                let url = val.split(" ").get_cloned(1)
+                if url is .Some(u) {
+                    let q = u.find("?") ?? u.len()
+                    path = u[..q].clone()
+                    has_req = true
+                }
             } else if key == "status" {
-                let st: Option<u64> = try std.num.parse_u64(v3)
+                // รองรับทั้ง number และ string ("200") — val ถูกตัด quote ออกแล้ว
+                let st: Option<u64> = try std.num.parse_u64(val)
                 if st is .Some(n) {
                     code = n
                     has_code = true
                 }
             } else if key == "remote_addr" {
-                addr = v3.clone()
+                addr = val.clone()
                 has_addr = true
             }
         }
@@ -423,4 +455,100 @@ test "render: text table ออกมาครบตาม format" {
     assert out.contains("== 12/Dec/2026 ==  hits: 10")
     assert out.contains("   3   /api/users")
     assert out.contains("   4   10.0.0.5")
+}
+
+test "compact: JSON แบบ compact (ไม่มี space หลัง : และ ,) ให้ผลถูกต้องเท่ากับ pretty" {
+    let pretty = r#"{"remote_addr": "10.0.0.1", "time_local": "12/Dec/2026:10:00:00 +0700", "request": "GET /api/users?page=2 HTTP/1.1", "status": 200, "body_bytes_sent": 512}
+{"remote_addr": "10.0.0.2", "time_local": "12/Dec/2026:10:01:00 +0700", "request": "GET /missing HTTP/1.1", "status": 404, "body_bytes_sent": 162}
+{"remote_addr": "10.0.0.1", "time_local": "12/Dec/2026:10:02:00 +0700", "request": "POST /api/login HTTP/1.1", "status": 500, "body_bytes_sent": 0}"#
+    let compact = r#"{"remote_addr":"10.0.0.1","time_local":"12/Dec/2026:10:00:00 +0700","request":"GET /api/users?page=2 HTTP/1.1","status":200,"body_bytes_sent":512}
+{"remote_addr":"10.0.0.2","time_local":"12/Dec/2026:10:01:00 +0700","request":"GET /missing HTTP/1.1","status":404,"body_bytes_sent":162}
+{"remote_addr":"10.0.0.1","time_local":"12/Dec/2026:10:02:00 +0700","request":"POST /api/login HTTP/1.1","status":500,"body_bytes_sent":0}"#
+    let sp = summarize(pretty)
+    let sc = summarize(compact)
+    // ทั้งสองรูปแบบให้ผลถูกต้องและเท่ากัน
+    assert total_hits(sc) == 3
+    assert summaries_equal(sp, sc)
+    assert cnt(sc.paths, "12/Dec/2026\t/api/users") == 1
+    assert cnt(sc.paths, "12/Dec/2026\t/missing") == 1
+    assert cnt(sc.paths, "12/Dec/2026\t/api/login") == 1
+    assert cnt(sc.codes, "12/Dec/2026\t200") == 1
+    assert cnt(sc.codes, "12/Dec/2026\t404") == 1
+    assert cnt(sc.codes, "12/Dec/2026\t500") == 1
+    assert cnt(sc.groups, "12/Dec/2026\t2xx") == 1
+    assert cnt(sc.groups, "12/Dec/2026\t4xx") == 1
+    assert cnt(sc.groups, "12/Dec/2026\t5xx") == 1
+    // top paths: เท่ากันทุกตัว → tie-break ตามลำดับใน log
+    let tp = top_n_day(sc.paths, "12/Dec/2026\t", 3)
+    assert tp[0] == "/api/users"
+    assert tp[1] == "/missing"
+    assert tp[2] == "/api/login"
+    // reference (naive) ก็ต้องรองรับทั้ง pretty และ compact และเท่ากับ fast
+    assert summaries_equal(naive_summarize(compact), sc)
+    assert summaries_equal(naive_summarize(pretty), sp)
+}
+
+test "policy: request เป็น \"-\" → ข้ามทั้งฝั่ง fast และ naive" {
+    let bad = r#"{"remote_addr": "10.0.0.1", "time_local": "12/Dec/2026:10:00:00 +0700", "request": "-", "status": 200, "body_bytes_sent": 5}"#
+    let good = r#"{"remote_addr": "10.0.0.2", "time_local": "12/Dec/2026:10:01:00 +0700", "request": "GET /ok HTTP/1.1", "status": 200, "body_bytes_sent": 5}"#
+    // บรรทัด request:"-" ถูกข้ามทั้งคู่
+    assert total_hits(summarize(bad)) == 0
+    assert total_hits(naive_summarize(bad)) == 0
+    // ในไฟล์เดียวกัน: นับเฉพาะบรรทัดที่ดี ไม่มี path "-" หลุดเข้ามา
+    let mixed = "${bad}\n${good}"
+    let s = summarize(mixed)
+    assert total_hits(s) == 1
+    assert cnt(s.paths, "12/Dec/2026\t/ok") == 1
+    assert !s.paths.contains("12/Dec/2026\t-")
+    assert summaries_equal(s, naive_summarize(mixed))
+}
+
+test "status เป็น string (\"200\") → นับเป็น 200 เหมือน number" {
+    let str_status = r#"{"remote_addr": "10.0.0.1", "time_local": "12/Dec/2026:10:00:00 +0700", "request": "GET /a HTTP/1.1", "status": "200", "body_bytes_sent": 5}"#
+    let num_status = r#"{"remote_addr": "10.0.0.1", "time_local": "12/Dec/2026:10:00:00 +0700", "request": "GET /a HTTP/1.1", "status": 200, "body_bytes_sent": 5}"#
+    let s = summarize(str_status)
+    assert total_hits(s) == 1
+    assert cnt(s.codes, "12/Dec/2026\t200") == 1
+    assert cnt(s.groups, "12/Dec/2026\t2xx") == 1
+    // number form ให้ผลเท่ากัน
+    assert summaries_equal(summarize(num_status), s)
+    // compact + string status + naive reference
+    let compact_str = r#"{"remote_addr":"10.0.0.1","time_local":"12/Dec/2026:10:00:00 +0700","request":"GET /a HTTP/1.1","status":"200","body_bytes_sent":5}"#
+    assert summaries_equal(summarize(compact_str), s)
+    assert summaries_equal(naive_summarize(compact_str), s)
+    assert summaries_equal(naive_summarize(str_status), s)
+}
+
+test "edge: empty log (ไม่มีบรรทัด) → ไม่พัง ผลเป็นศูนย์" {
+    let s = summarize("")
+    assert total_hits(s) == 0
+    assert s.hits.len() == 0
+    let out = render(s)
+    assert out.contains("day          hits")
+    assert summaries_equal(s, naive_summarize(""))
+}
+
+test "edge: ทุกบรรทัด invalid → render ไม่พัง + ข้ามหมด" {
+    let bad = "not json at all\n{\"foo\": 1}\n{\"remote_addr\": \"1.2.3.4\"}\n{\"request\": \"GET /x HTTP/1.1\"}"
+    let s = summarize(bad)
+    assert total_hits(s) == 0
+    assert s.hits.len() == 0
+    let out = render(s)
+    assert out.contains("nginxsum — daily summary")
+    assert summaries_equal(s, naive_summarize(bad))
+}
+
+test "edge: path มี UTF-8 → slice ที่ char boundary + นับเป็นอักขระ ไม่ใช่ไบต์" {
+    let line = r#"{"remote_addr": "10.0.0.1", "time_local": "12/Dec/2026:10:00:00 +0700", "request": "GET /files/ไฟล์/เอกสาร?x=1 HTTP/1.1", "status": 200, "body_bytes_sent": 5}"#
+    let s = summarize(line)
+    assert total_hits(s) == 1
+    let expect = "/files/ไฟล์/เอกสาร"
+    // path ตัด query ออก เก็บอักขระไทยครบ (ไม่ถูกตัดกลางอักขระหลายไบต์)
+    assert s.paths.contains("12/Dec/2026\t$expect")
+    let tp = top_n_day(s.paths, "12/Dec/2026\t", 1)
+    assert tp[0] == expect
+    // .len() คือจำนวนไบต์; UTF-8 ทำให้ไบต์ > อักขระ → ยืนยันว่า key ถูกนับเป็นอักขระไม่ใช่ไบต์
+    assert expect.len() > 10
+    // naive reference เห็นตรงกัน
+    assert summaries_equal(s, naive_summarize(line))
 }
