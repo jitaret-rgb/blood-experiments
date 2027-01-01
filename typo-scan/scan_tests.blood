@@ -137,8 +137,10 @@ test "escape sequences are real control bytes" {
 test "is_thai covers exactly U+0E00-U+0E7F" {
     assert is_thai(3584)
     assert is_thai(3647)
+    assert is_thai(3648)
+    assert is_thai(3711)
     assert !is_thai(3583)
-    assert !is_thai(3648)
+    assert !is_thai(3712)
     assert !is_thai(65)
     assert !is_thai(32)
 }
@@ -229,6 +231,22 @@ test "fixture embedded.md and clean.md are clean" {
     let es = parse_wordlist(fixture_wordlist())
     assert scan_text("fixtures/embedded.md", fixture_embedded(), es).len() == 0
     assert scan_text("fixtures/clean.md", fixture_clean(), es).len() == 0
+}
+
+// ---------------------------------------------------------------------------
+// wordlist BOM — U+FEFF หัวไฟล์ต้องถูกตัดก่อน parse ไม่งั้น entry แรก match ไม่ได้ตลอดกาล
+// ---------------------------------------------------------------------------
+
+test "wordlist with BOM and CRLF still parses and matches the first entry" {
+    let bom = std.text.from_scalar('\u{feff}')
+    let es = parse_wordlist("${bom}สหรัป\tสหรัฐ\r\nโอกาศ\tโอกาส\r\n")
+    assert es.len() == 2
+    assert es[0].wrong == "สหรัป"
+    assert es[0].suggestion == "สหรัฐ"
+    assert es[1].wrong == "โอกาศ"
+    assert es[1].suggestion == "โอกาส"
+    let rows = render_findings(scan_text("t.md", "เจอ สหรัป และ โอกาศ", es))
+    assert rows == "t.md\t1\t5\tสหรัป\tสหรัฐ\nt.md\t1\t15\tโอกาศ\tโอกาส\n"
 }
 
 // ---------------------------------------------------------------------------

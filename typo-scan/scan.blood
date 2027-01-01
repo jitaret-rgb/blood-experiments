@@ -6,7 +6,7 @@ pub struct Entry {
     pub suggestion: str,
 }
 
-/// ผลตรวจหนึ่งตำแหน่ง: col นับเป็นอักขระ (Unicode scalar) 1-based
+/// ผลตรวจหนึ่งตำแหน่ง: col นับ Unicode scalar (ไม่ใช่ grapheme) 1-based
 pub struct Finding {
     pub file: str,
     pub line: u64,
@@ -33,22 +33,18 @@ pub struct Cli {
     pub paths: Vec<str>,
 }
 
-/// ช่วงที่ is_thai ตรวจ: U+0E00-U+0E3F = 3584-3647
+/// ช่วงที่ is_thai ตรวจ: U+0E00-U+0E7F = 3584-3711 (ตัวอักษรไทยทั้งบล็อก)
 pub fn is_thai(c: u32) -> bool {
-    c >= 3584 && c <= 3647
-}
-
-/// word boundary ต้องบล็อกตัวอักษรไทยทั้งบล็อก U+0E00-U+0E7F = 3584-3711
-/// (is_thai ครอบแค่ U+0E00-U+0E3F จึงเติมช่วง U+0E40-U+0E7F ให้ครบ)
-priv fn is_thai_block(c: u32) -> bool {
-    is_thai(c) || (c >= 3648 && c <= 3711)
+    c >= 3584 && c <= 3711
 }
 
 /// parse wordlist: บรรทัด `#` = comment, `คำผิด<TAB>คำแนะนำ`, ไม่มี TAB = แจ้งอย่างเดียว
 /// TAB ที่สองขึ้นไปกลายเป็นช่องว่างในคำแนะนำ (รักษาตาราง TSV ให้ครบ 5 คอลัมน์)
+/// หัวไฟล์มี BOM (U+FEFF) ให้ตัดทิ้งก่อน — ไม่งั้น entry แรกติด BOM แล้ว match ไม่ได้ตลอดกาล
 pub fn parse_wordlist(text: str) -> Vec<Entry> {
+    let body = std.text.strip_prefix(text, std.text.from_scalar('\u{feff}')) ?? text
     let out = Vec.new<Entry>()
-    for line in text.lines() {
+    for line in body.lines() {
         let t = line.trim()
         if t.is_empty() { continue }
         if t.starts_with("#") { continue }
@@ -73,14 +69,14 @@ priv fn scan_line_into(file: str, line_no: u64, line: str, entries: Vec<Entry>, 
             let e = entries[i]
             let w = e.wrong
             if !w.is_empty() && line.len() >= pos + w.len() && std.text.matches_at(line, pos, w) {
-                let before_ok = pos == 0 || !is_thai_block(prev)
+                let before_ok = pos == 0 || !is_thai(prev)
                 let end = pos + w.len()
                 let after_ok = if end >= line.len() {
                     true
                 } else {
                     let d = std.text.decode_char(line, end)
                     let cp: u32 = d.c
-                    !is_thai_block(cp)
+                    !is_thai(cp)
                 }
                 if before_ok && after_ok {
                     out.push(Finding { file: file.clone(), line: line_no, col: col, found: w.clone(), suggestion: e.suggestion.clone() })
