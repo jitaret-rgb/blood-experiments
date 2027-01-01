@@ -142,7 +142,7 @@ pub fn render_chart(title: str, rows: Vec<Row>, glyph: str, width: u64) -> str {
     out
 }
 
-/// digest เต็มสำหรับ ops: กราฟ hits/วัน + hits/blog (เรียงวันที่มาก→น้อย, blog มาก→น้อยแล้วชื่อ)
+/// digest เต็มสำหรับ ops: กราฟ hits/วัน + hits/blog (เรียงวันที่น้อย→มาก, blog มาก→น้อยแล้วชื่อ)
 /// + บรรทัดบอก scale ปิดท้าย; `ascii = true` ใช้ '#' แทน block character
 pub fn render_digest(text: str, ascii: bool) -> str {
     let glyph = if ascii { GLYPH_ASCII } else { GLYPH_BLOCK }

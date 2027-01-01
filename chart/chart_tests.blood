@@ -243,7 +243,7 @@ test "render_digest: --ascii fallback ใช้ # แทน block character" {
     assert render_digest(LOGSUM_OUT, true) == expected
 }
 
-test "sort: วันที่มาก→น้อย, blog hits มาก→น้อยแล้วชื่อ (differential กับลำดับ fixture มือ)" {
+test "sort: วันที่น้อย→มาก, blog hits มาก→น้อยแล้วชื่อ (differential กับลำดับ fixture มือ)" {
     // file order: วันที่สลับกัน, blog = zz(1) aa(3) mm(1) — เรียงแล้วต้องได้ aa mm zz
     let text = "date        hits   ok   err   avg_ms\n2027-01-02   1   1   0   10\n2027-01-01   1   1   0   10\n\nper blog:\nblog       hits   ok   err   avg_ms\nzz   1   1   0   10\naa   3   3   0   10\nmm   1   1   0   10\n"
     let expected = "requests/day\n2027-01-01  #################### 1\n2027-01-02  #################### 1\n\nrequests/blog\naa  #################### 3\nmm  ###### 1\nzz  ###### 1\n\nscale: max-normalized, 20 cols = chart max\n"
