@@ -1,7 +1,8 @@
 namespace typo_scan
 
 // word boundary — คำผิดติดตัวอักษรไทย U+0E40-U+0E7F (เ โ ไ ใ ็-๎ ๅ)
-// เพียงฝั่งเดียวก็ต้องบล็อก: เคสเหล่านี้ไม่มีใน scan_tests.blood
+// เพียงฝั่งเดียวก็ต้องบล็อก — ฝั่งขวา (ไ) มีใน scan_tests.blood แล้ว (สหรัปไป/ในสหรัปได้);
+// เคสใหม่จริงที่ตรึงที่นี่ = left-side-only (เ ใ ้ นำหน้าอย่างเดียวก็บล็อก) + single-char neighbour
 
 test "boundary: U+0E40-U+0E7F neighbour on the right alone blocks" {
     let es = parse_wordlist("สหรัป\tสหรัฐ\n")
@@ -21,3 +22,60 @@ test "boundary: non-Thai neighbours still allow a match" {
     let es = parse_wordlist("สหรัป\tสหรัฐ\n")
     assert render_findings(scan_text("t.md", "xสหรัป!", es)) == "t.md\t1\t2\tสหรัป\tสหรัฐ\n"
 }
+
+// ---------------------------------------------------------------------------
+// collect_md: dedupe path ซ้ำ — path เดิมที่โผล่ซ้ำ (CLI paths ทับซ้อน) ต้องเข้าแค่รอบเดียว
+// ---------------------------------------------------------------------------
+
+test "collect: push_unique dedupes a repeated path before push" {
+    let files = Vec.new<str>()
+    push_unique(mut files, "docs/a.md")
+    push_unique(mut files, "docs/a.md")
+    push_unique(mut files, "docs/b.md")
+    push_unique(mut files, "docs/a.md")
+    assert files.len() == 2
+    assert files[0] == "docs/a.md"
+    assert files[1] == "docs/b.md"
+}
+
+// ---------------------------------------------------------------------------
+// collect_md entry-kind branch — dot-dir ต้องข้ามเฉพาะ Dir เท่านั้น (ตรง doc):
+// ทดสอบด้วย input จำลองที่ branch จริง (pure) — FS-level test (TempDir) ถูก VM engine
+// ปฏิเสธ (host effects require native execution) เลยตรึงพฤติกรรมที่ entry-kind branch
+// ---------------------------------------------------------------------------
+
+test "collect: dot-dir skips only Dir, .hidden.md still gets scanned" {
+    assert classify_entry(".hidden.md", std.sys.FileKind.File) == EntryAction.Collect
+    assert classify_entry("normal.md", std.sys.FileKind.File) == EntryAction.Collect
+    assert classify_entry(".git", std.sys.FileKind.Dir) == EntryAction.SkipDotDir
+    assert classify_entry(".config", std.sys.FileKind.Dir) == EntryAction.SkipDotDir
+    assert classify_entry("notes", std.sys.FileKind.Dir) == EntryAction.Recurse
+    assert classify_entry("normal.txt", std.sys.FileKind.File) == EntryAction.Ignore
+}
+
+// ---------------------------------------------------------------------------
+// collect_md: symlink ห้ามตกหล่นเงียบ — ต้องได้ WarnSymlink + warning ระบุชื่อ + นับในสรุป:
+// สร้าง symlink จริงใน pure layer ไม่ได้ (SystemFs ไม่มี symlink op; SimFs/TempDir ถูก
+// VM engine ปฏิเสธ) — เลย assert ที่ entry-kind branch ด้วย input จำลอง + render จริง
+// ---------------------------------------------------------------------------
+
+test "collect: symlink entry must warn instead of silent skip" {
+    assert classify_entry("l.md", std.sys.FileKind.Symlink) == EntryAction.WarnSymlink
+    assert classify_entry(".link", std.sys.FileKind.Symlink) == EntryAction.WarnSymlink
+}
+
+test "collect: skip report names each symlink and counts them in the summary" {
+    let one = Vec.new<str>()
+    one.push("docs/l.md")
+    assert render_skipped(one) == "warning: skipped symlink: docs/l.md\nข้าม symlink 1 รายการ\n"
+    let two = Vec.new<str>()
+    two.push("docs/l.md")
+    two.push("img/logo.png")
+    let out = render_skipped(two)
+    assert out.contains("warning: skipped symlink: docs/l.md")
+    assert out.contains("warning: skipped symlink: img/logo.png")
+    assert out.contains("ข้าม symlink 2 รายการ")
+    let none = Vec.new<str>()
+    assert render_skipped(none) == ""
+}
+

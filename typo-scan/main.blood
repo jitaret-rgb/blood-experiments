@@ -21,22 +21,79 @@ priv fn load_wordlist(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdi
     }
 }
 
-/// เก็บไฟล์ .md (recursive) จาก path เดียว — เฉพาะ File ที่ลงท้าย .md และ Dir ที่ไม่ใช่ dot-dir
-priv fn collect_md(path: str, mut files: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// ประเภทการจัดการ entry ใน collect_md — ตรึงพฤติกรรม dot-dir/symlink/.md ด้วย input จำลอง
+@derive(Copy, std.Eq)
+pub enum EntryAction {
+    Recurse,      // Dir ปกติ — ลงต่อ
+    Collect,      // File ที่ลงท้าย .md
+    SkipDotDir,   // Dir ขึ้นต้น . — ข้ามเงียบตาม doc
+    WarnSymlink,  // Symlink — ข้าม + เตือน (ห้ามตกหล่นเงียบ)
+    Ignore,       // ชนิดอื่น/ไฟล์ไม่ใช่ .md — ข้ามเงียบ
+}
+
+/// entry-kind branch ของ collect_md (pure): ตัดสินใจจากชื่อ+ชนิดของ entry
+/// dot-dir = เฉพาะ Dir ที่ขึ้นต้น . เท่านั้น — `.hidden.md` ยังถูกสแกนตาม doc
+pub fn classify_entry(name: str, kind: std.sys.FileKind) -> EntryAction {
+    if kind == std.sys.FileKind.Dir {
+        if name.starts_with(".") {
+            EntryAction.SkipDotDir
+        } else {
+            EntryAction.Recurse
+        }
+    } else if kind == std.sys.FileKind.File {
+        if name.ends_with(".md") {
+            EntryAction.Collect
+        } else {
+            EntryAction.Ignore
+        }
+    } else if kind == std.sys.FileKind.Symlink {
+        EntryAction.WarnSymlink
+    } else {
+        EntryAction.Ignore
+    }
+}
+
+/// เก็บ path แบบไม่ซ้ำ (dedupe ก่อน push) — CLI paths ที่ทับซ้อนต้องไม่ทำให้ไฟล์เดิมถูกส่งซ้ำ
+pub fn push_unique(mut files: Vec<str>, p: str) {
+    if !files.contains(p) {
+        files.push(p.clone())
+    }
+}
+
+/// รายงาน symlink ที่ถูกข้าม: บรรทัดเตือนระบุชื่อทุกตัว + บรรทัดสรุปนับจำนวน (ว่างถ้าไม่มี)
+pub fn render_skipped(skipped: Vec<str>) -> str {
+    if skipped.is_empty() {
+        return ""
+    }
+    let out = ""
+    for p in skipped {
+        out.push("warning: skipped symlink: $p\n")
+    }
+    out.push("ข้าม symlink ${skipped.len()} รายการ\n")
+    out
+}
+
+/// เก็บไฟล์ .md (recursive) จาก path เดียว — เฉพาะ File ที่ลงท้าย .md และ Dir ที่ไม่ใช่ dot-dir;
+/// Symlink ห้ามตกหล่นเงียบ: ข้ามแล้วเก็บชื่อลง skipped ไว้รายงาน warning ใน output
+priv fn collect_md(path: str, mut files: Vec<str>, mut skipped: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let st = std.sys.Fs.lstat(path)?
     if st.kind == std.sys.FileKind.Dir {
         let entries = std.sys.Fs.list(path)?
         for e in entries {
-            if e.name.starts_with(".") { continue }
             let sub = std.path.join(path, e.name)
-            if e.kind == std.sys.FileKind.Dir {
-                collect_md(sub, mut files)?
-            } else if e.kind == std.sys.FileKind.File && e.name.ends_with(".md") {
-                files.push(sub)
+            let act = classify_entry(e.name, e.kind)
+            if act == EntryAction.Recurse {
+                collect_md(sub, mut files, mut skipped)?
+            } else if act == EntryAction.Collect {
+                push_unique(mut files, sub)
+            } else if act == EntryAction.WarnSymlink {
+                skipped.push(sub)
             }
         }
     } else if st.kind == std.sys.FileKind.File && path.ends_with(".md") {
-        files.push(path.clone())
+        push_unique(mut files, path.clone())
+    } else if st.kind == std.sys.FileKind.Symlink {
+        skipped.push(path.clone())
     }
 }
 
@@ -72,9 +129,10 @@ pub fn main() -> u8 fails { std.sys.IoError } {
 
         // collect
         let collected = Vec.new<str>()
+        let skipped = Vec.new<str>()
         let read_errors = Vec.new<str>()
         for p in cli.paths {
-            let ok = try { collect_md(p, mut collected)?; true } catch { std.sys.IoError { .. } => false }
+            let ok = try { collect_md(p, mut collected, mut skipped)?; true } catch { std.sys.IoError { .. } => false }
             if !ok {
                 read_errors.push("cannot access path: $p")
             }
@@ -97,6 +155,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
 
         std.sys.Stdio.write_out(render_findings(report.findings))?
         std.sys.Stdio.write_out(render_summary(report.findings))?
+        std.sys.Stdio.write_out(render_skipped(skipped))?
         for e in report.errors {
             std.sys.Stdio.eprintln("typo-scan: $e")
         }
