@@ -1,0 +1,160 @@
+namespace chart
+
+// render.blood — core บริสุทธิ์: ข้อความ output ของ logsum → bar chart ASCII สำหรับ ops digest
+// ทุกฟังก์ชันเป็น pure (str/struct → str) — ไม่แตะ I/O, รันใน VM engine ได้ทั้งหมด
+//
+// รูปแบบ input ที่รับ (stdout ของ logsum.main — ยืนยันจาก binary จริง):
+//   date        hits   ok   err   avg_ms
+//   2027-01-01   2   1   1   75
+//   <ว่าง>
+//   per blog:
+//   blog       hits   ok   err   avg_ms
+//   tummy   2   1   1   75
+// ฟิลด์คั่นด้วยช่องว่าง 3 ตัว; บรรทัด header/ว่าง/ตัวคั่น section ถูกข้าม
+//
+// scale ของบาร์: max-normalized — คอลัมน์เต็ม 20 = ค่าสูงสุดของชุดนั้น (floor)
+
+/// 1 แถวข้อมูลจากตารางของ logsum: label (วันที่/blog) + ค่า hits
+struct Row {
+    label: str,
+    value: u64,
+}
+
+/// ความกว้างบาร์สูงสุด (คอลัมน์) ต่อ 1 กราฟ
+const BAR_WIDTH: u64 = 20
+
+/// glyph บาร์: UTF-8 block character (fallback เป็น '#' ดู render_digest)
+const GLYPH_BLOCK: str = "█"
+const GLYPH_ASCII: str = "#"
+
+/// เลข → ข้อความคั่นหลักพัน: 1204 → "1,204" (สแกนจากซ้าย เติม comma ก่อนหลักที่ (len-i) % 3 == 0)
+fn fmt_commas(n: u64) -> str {
+    let s = std.text.show(n)
+    let out: str = ""
+    let len = s.len()
+    let i: u64 = 0
+    for c in s.chars() {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(",")
+        }
+        std.text.push_char(mut out, c)
+        i += 1
+    }
+    out
+}
+
+/// นับอักขระ (code point) ไม่ใช่ไบต์ — ใช้จัดช่อง label ให้เท่ากันในสายตา
+fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() {
+        n += 1
+    }
+    n
+}
+
+/// เติมช่องว่างขวาให้ label กว้างเท่ากัน (นับอักขระ ไม่ใช่ไบต์)
+fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    let pad = width - char_count(s)
+    for _ in 0..pad {
+        out.push(" ")
+    }
+    out
+}
+
+/// ความกว้างบาร์ = floor(value * width / max), max = 0 → 0 (ไม่มีการหารด้วยศูนย์)
+fn bar_width(value: u64, max: u64, width: u64) -> u64 {
+    if max == 0 { return 0 }
+    value * width / max
+}
+
+/// บาร์จาก glyph ซ้ำ n ครั้ง — จำนวนครั้ง = จำนวนคอลัมน์ (ตัวอักษร UTF-8 หลายไบต์นับเป็น 1 คอลัมน์)
+fn bar(glyph: str, n: u64) -> str {
+    let out: str = ""
+    for _ in 0..n {
+        out.push(glyph)
+    }
+    out
+}
+
+/// บรรทัดแถวข้อมูล: <label>   <hits>   <ok>   <err>   <avg>
+/// นับ field จากขวา 4 ตัว → label ที่มี "   " ในตัวก็ยังอ่านได้; บรรทัดอื่น (header/ว่าง) → .None
+fn parse_row(line: str) -> Option<Row> {
+    let parts = line.split("   ")
+    let n = parts.len()
+    if n < 5 { return Option.None }
+    // ทั้ง 4 field สุดท้ายต้องเป็นตัวเลข (hits/ok/err/avg) — ไม่งั้นไม่ใช่แถวข้อมูล
+    let hits: Option<u64> = try std.num.parse_u64(parts[n - 4].trim())
+    let ok: Option<u64> = try std.num.parse_u64(parts[n - 3].trim())
+    let err: Option<u64> = try std.num.parse_u64(parts[n - 2].trim())
+    let avg: Option<u64> = try std.num.parse_u64(parts[n - 1].trim())
+    if hits.is_none() || ok.is_none() || err.is_none() || avg.is_none() { return Option.None }
+    let label = std.text.join(parts.slice(0, n - 4), "   ")
+    Option.Some(Row { label, value: hits.unwrap_or(0) })
+}
+
+/// แยก output ของ logsum เป็น 2 ชุดแถว: ตารางรายวัน (ก่อน "per blog:") / ตารางราย blog (หลัง)
+/// คงลำดับตามไฟล์ (logsum ออกตาม Map insertion order) — การเรียงใหม่เป็นหน้าที่ของ render_digest
+pub fn parse_sections(text: str) -> (Vec<Row>, Vec<Row>) {
+    let dates: Vec<Row> = []
+    let blogs: Vec<Row> = []
+    let in_blogs = false
+    for line in text.lines() {
+        if line.trim() == "per blog:" {
+            in_blogs = true
+            continue
+        }
+        let .Some(r) = parse_row(line) else { continue }
+        if in_blogs {
+            blogs.push(r)
+        } else {
+            dates.push(r)
+        }
+    }
+    (dates, blogs)
+}
+
+/// วาด bar chart ASCII 1 ชุด — แถวตามลำดับที่ได้, bar แบบ max-normalized:
+/// คอลัมน์เต็ม `width` = ค่ามากสุดของชุด rows, ป้ายท้ายแถว = ตัวเลขจริงคั่น comma
+pub fn render_chart(title: str, rows: Vec<Row>, glyph: str, width: u64) -> str {
+    let out: str = ""
+    out.push(title)
+    out.push("\n")
+    if rows.is_empty() {
+        out.push("(no data)\n")
+        return out
+    }
+    let max: u64 = 0
+    let label_w: u64 = 0
+    for r in rows {
+        if r.value > max { max = r.value }
+        let w = char_count(r.label)
+        if w > label_w { label_w = w }
+    }
+    for r in rows {
+        out.push(pad_right(r.label, label_w))
+        out.push("  ")
+        out.push(bar(glyph, bar_width(r.value, max, width)))
+        out.push(" ")
+        out.push(fmt_commas(r.value))
+        out.push("\n")
+    }
+    out
+}
+
+/// digest เต็มสำหรับ ops: กราฟ hits/วัน + hits/blog (เรียงวันที่มาก→น้อย, blog มาก→น้อยแล้วชื่อ)
+/// + บรรทัดบอก scale ปิดท้าย; `ascii = true` ใช้ '#' แทน block character
+pub fn render_digest(text: str, ascii: bool) -> str {
+    let glyph = if ascii { GLYPH_ASCII } else { GLYPH_BLOCK }
+    let (dates, blogs) = parse_sections(text)
+    dates.sort_by({ (a: Row, b: Row) -> Ordering => a.label.cmp(b.label) })
+    blogs.sort_by({ (a: Row, b: Row) -> Ordering =>
+        b.value.cmp(a.value).then_with({ => a.label.cmp(b.label) })
+    })
+    let out: str = ""
+    out.push(render_chart("requests/day", dates, glyph, BAR_WIDTH))
+    out.push("\n")
+    out.push(render_chart("requests/blog", blogs, glyph, BAR_WIDTH))
+    out.push("\nscale: max-normalized, $BAR_WIDTH cols = chart max\n")
+    out
+}

@@ -1,0 +1,251 @@
+namespace chart
+
+// chart_tests.blood — differential tests ของ core (render.blood) + pin ของ SVG เดิม
+// หลักการ: reference implementation ด้านล่างเขียนด้วยตรรกะคนละทางกับโค้ดจริง
+// (นับ bar ด้วย repeated addition / จัด comma จากขวา / นับ char จากไบต์) หรือ fixture คำนวณมือ
+// — เทียบกับ implementation เองอย่างเดียวไม่พอ (บั๊ก systematic ผ่านได้ทั้งคู่)
+
+// ---- reference implementations (คนละ algorithm กับ render.blood) ----
+
+/// จำนวน bar: ค่าใหญ่สุด n ที่ n * max <= value * width — นับทีละ step ไม่ใช้ division
+fn ref_bar_count(value: u64, max: u64, width: u64) -> u64 {
+    if max == 0 { return 0 }
+    loop (n: u64 = 0, acc: u64 = 0) {
+        if acc + max > value * width { break n }
+        continue(n + 1, acc + max)
+    }
+}
+
+/// comma format: ตัดเป็นกลุ่ม 3 หลักจาก "ขวา" ด้วย % 1000 แล้ว pad 0 นำ (คนละทางกับสแกนจากซ้าย)
+fn ref_commas(n: u64) -> str {
+    if n == 0 { return "0" }
+    let groups: Vec<str> = []
+    loop (x: u64 = n) {
+        if x == 0 { break }
+        let g = x % 1000
+        let rest = x / 1000
+        let gs = std.text.show(g)
+        let p: str = ""
+        if rest > 0 {
+            for _ in gs.len()..3 { p.push("0") }
+        }
+        p.push(gs)
+        groups.push(p)
+        continue(rest)
+    }
+    let out: str = ""
+    loop (i: u64 = groups.len()) {
+        if i == 0 { break }
+        let j = i - 1
+        out.push(groups[j])
+        if j > 0 { out.push(",") }
+        continue(j)
+    }
+    out
+}
+
+/// นับอักขระจากไบต์: นับไบต์ที่ไม่ใช่ UTF-8 continuation (10xxxxxx) — ไม่ใช้ .chars()
+fn ref_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if (s.byte(i) & 0xC0) != 0x80 { n += 1 }
+    }
+    n
+}
+
+// ---- fixture: stdout จริงของ logsum (ยืนยันจาก binary จริง) ----
+
+const LOGSUM_OUT: str = "date        hits   ok   err   avg_ms\n2027-01-01   2   1   1   75\n2027-01-02   2   2   0   250\n\nper blog:\nblog       hits   ok   err   avg_ms\ntummy   2   1   1   75\nneng   1   1   0   200\nunknown   1   1   0   300\n"
+
+// ---- pin ของ SVG เดิม ----
+
+test "benchmark_svg pin เนื้อหา docs/benchmark.svg" {
+    let pin: str = ""
+    pin.push("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"560\" height=\"240\" font-family=\"sans-serif\">\n")
+    pin.push("  <rect width=\"560\" height=\"240\" fill=\"#0d1117\"/>\n")
+    pin.push("  <text x=\"280\" y=\"32\" fill=\"#e6edf3\" font-size=\"18\" text-anchor=\"middle\" font-weight=\"bold\">logsum — 100,000 NDJSON lines (10.6 MB)</text>\n")
+    pin.push("  <text x=\"280\" y=\"52\" fill=\"#8b949e\" font-size=\"12\" text-anchor=\"middle\">memory-safe · no GC pause · single static binary</text>\n")
+    pin.push("  <text x=\"20\" y=\"97\" fill=\"#e6edf3\" font-size=\"14\">Blood</text>\n")
+    pin.push("  <rect x=\"90\" y=\"82\" width=\"234\" height=\"24\" rx=\"4\" fill=\"#4a9eff\"/>\n")
+    pin.push("  <text x=\"334\" y=\"99\" fill=\"#e6edf3\" font-size=\"13\">1.3s</text>\n")
+    pin.push("  <text x=\"20\" y=\"147\" fill=\"#e6edf3\" font-size=\"14\">Python</text>\n")
+    pin.push("  <rect x=\"90\" y=\"132\" width=\"396\" height=\"24\" rx=\"4\" fill=\"#8b949e\"/>\n")
+    pin.push("  <text x=\"496\" y=\"149\" fill=\"#e6edf3\" font-size=\"13\">2.2s</text>\n")
+    pin.push("  <text x=\"280\" y=\"200\" fill=\"#4a9eff\" font-size=\"15\" text-anchor=\"middle\" font-weight=\"bold\">≈1.7× faster</text>\n")
+    pin.push("  <text x=\"280\" y=\"222\" fill=\"#8b949e\" font-size=\"11\" text-anchor=\"middle\">AlmaLinux 9 · Xeon E5-2695 v2 · Blood --dev (BLOOD_CPU=generic) vs CPython 3.9</text>\n")
+    pin.push("</svg>\n")
+    assert benchmark_svg() == pin
+}
+
+// ---- differential: scale/bar width ----
+
+test "bar_width differential กับ reference นับซ้ำ" {
+    assert bar_width(0, 0, 20) == ref_bar_count(0, 0, 20)
+    assert bar_width(5, 0, 20) == ref_bar_count(5, 0, 20)
+    assert bar_width(0, 5, 20) == ref_bar_count(0, 5, 20)
+    assert bar_width(1, 3, 20) == ref_bar_count(1, 3, 20)
+    assert bar_width(3, 3, 20) == ref_bar_count(3, 3, 20)
+    assert bar_width(618, 1204, 20) == ref_bar_count(618, 1204, 20)
+    assert bar_width(1204, 1204, 20) == ref_bar_count(1204, 1204, 20)
+    assert bar_width(999, 1000, 1) == ref_bar_count(999, 1000, 1)
+    assert bar_width(30, 13, 7) == ref_bar_count(30, 13, 7)
+    // กวาดค่า 0..40 และ width 1..25
+    for v in 0..40 {
+        assert bar_width(v, 39, 20) == ref_bar_count(v, 39, 20)
+    }
+    for w in 1..25 {
+        assert bar_width(7, 13, w) == ref_bar_count(7, 13, w)
+    }
+    // ค่า hand-compute: floor(618 * 20 / 1204) = floor(10.27) = 10
+    assert bar_width(618, 1204, 20) == 10
+    assert bar_width(1204, 1204, 20) == 20
+    assert bar_width(0, 0, 20) == 0
+}
+
+// ---- differential: comma format ----
+
+test "fmt_commas differential กับ reference จัดกลุ่มจากขวา" {
+    let cases: Vec<u64> = []
+    cases.push(0)
+    cases.push(5)
+    cases.push(618)
+    cases.push(999)
+    cases.push(1000)
+    cases.push(1204)
+    cases.push(999999)
+    cases.push(1000000)
+    cases.push(123456789)
+    cases.push(1000000000)
+    for n in cases {
+        assert fmt_commas(n) == ref_commas(n)
+    }
+    // ค่ามือตามตัวอย่าง
+    assert fmt_commas(1204) == "1,204"
+    assert fmt_commas(618) == "618"
+    assert fmt_commas(1000000) == "1,000,000"
+    assert fmt_commas(0) == "0"
+}
+
+// ---- differential: unicode width ----
+
+test "char_count นับอักขระไม่ใช่ไบต์ (differential กับ byte scan)" {
+    assert char_count("abc") == ref_char_count("abc")
+    assert char_count("น้อง") == ref_char_count("น้อง")
+    assert char_count("aชb") == ref_char_count("aชb")
+    assert char_count("") == ref_char_count("")
+    // "น้อง" = 4 code points / 12 ไบต์ — ใช้ .chars() ต้องได้ 4
+    assert char_count("น้อง") == 4
+    assert char_count("abc") == 3
+    assert char_count("") == 0
+}
+
+// ---- fixture คำนวณมือ: ผังตัวอย่าง (1,204 / 618, bar 20 คอลัมน์ = max) ----
+
+test "render_chart ตรงกับ fixture คำนวณมือ" {
+    let rows: Vec<Row> = []
+    rows.push(Row { label: "2027-01-01", value: 1204 })
+    rows.push(Row { label: "2027-01-02", value: 618 })
+    let expected = "requests/day\n2027-01-01  ████████████████████ 1,204\n2027-01-02  ██████████ 618\n"
+    assert render_chart("requests/day", rows, "█", 20) == expected
+}
+
+// ---- edge cases ----
+
+test "edge: 0 rows → (no data)" {
+    let rows: Vec<Row> = []
+    assert render_chart("requests/day", rows, "█", 20) == "requests/day\n(no data)\n"
+}
+
+test "edge: max=0 → bar ว่างทุกแถว ไม่หารด้วยศูนย์" {
+    let rows: Vec<Row> = []
+    rows.push(Row { label: "2027-01-01", value: 0 })
+    rows.push(Row { label: "2027-01-02", value: 0 })
+    let expected = "requests/day\n2027-01-01   0\n2027-01-02   0\n"
+    assert render_chart("requests/day", rows, "█", 20) == expected
+}
+
+test "edge: empty input → ทั้งสองกราฟ (no data)" {
+    let expected = "requests/day\n(no data)\n\nrequests/blog\n(no data)\n\nscale: max-normalized, 20 cols = chart max\n"
+    assert render_digest("", false) == expected
+}
+
+test "edge: unicode width — label ไทยจัดช่องด้วยอักขระ ไม่ใช่ไบต์" {
+    let rows: Vec<Row> = []
+    rows.push(Row { label: "น้อง", value: 4 })
+    rows.push(Row { label: "ab", value: 2 })
+    // label_w = 4 (น้อง = 4 chars) → "ab" ต้อง pad 2 ช่อง (ถ้านับไบต์จะ pad 10 ช่อง)
+    let expected = "unicode\nน้อง  ████████████████████ 4\nab    ██████████ 2\n"
+    assert render_chart("unicode", rows, "█", 20) == expected
+}
+
+// ---- parse ----
+
+test "parse_sections อ่าน output จริงของ logsum" {
+    let (dates, blogs) = parse_sections(LOGSUM_OUT)
+    assert dates.len() == 2
+    assert dates[0].label == "2027-01-01"
+    assert dates[0].value == 2
+    assert dates[1].label == "2027-01-02"
+    assert dates[1].value == 2
+    assert blogs.len() == 3
+    assert blogs[0].label == "tummy"
+    assert blogs[0].value == 2
+    assert blogs[1].label == "neng"
+    assert blogs[1].value == 1
+    assert blogs[2].label == "unknown"
+    assert blogs[2].value == 1
+}
+
+test "parse_row: label มีช่องว่าง 3 ตัว — นับ field จากขวา" {
+    let got = parse_row("a   b   10   2   3   4")
+    assert got.is_some()
+    let r = got.unwrap_or(Row { label: "", value: 0 })
+    assert r.label == "a   b"
+    assert r.value == 10
+}
+
+test "parse_row: header/บรรทัดว่าง/ไม่ใช่ตัวเลข → .None" {
+    assert parse_row("date        hits   ok   err   avg_ms").is_none()
+    assert parse_row("blog       hits   ok   err   avg_ms").is_none()
+    assert parse_row("").is_none()
+    assert parse_row("per blog:").is_none()
+    assert parse_row("x   y   z   1   2   3").is_none()
+}
+
+// ---- differential ข้าม reference: logsum.py format (header "key ...", หัวข้อ "per date:")
+//      ต้อง parse ได้ผลเท่ากับ format ของ binary logsum ----
+
+test "parse_sections: output แบบ logsum.py ได้ผลเท่ากับแบบ binary" {
+    let py_out = "per date:\nkey        hits   ok   err   avg_ms\n2027-01-01   2   1   1   75\n2027-01-02   2   2   0   250\n\nper blog:\nkey        hits   ok   err   avg_ms\ntummy   2   1   1   75\nneng   1   1   0   200\nunknown   1   1   0   300\n"
+    let (pd, pb) = parse_sections(py_out)
+    let (d, b) = parse_sections(LOGSUM_OUT)
+    assert pd.len() == d.len()
+    assert pb.len() == b.len()
+    for i in 0..pd.len() {
+        assert pd[i].label == d[i].label
+        assert pd[i].value == d[i].value
+    }
+    for i in 0..pb.len() {
+        assert pb[i].label == b[i].label
+        assert pb[i].value == b[i].value
+    }
+}
+
+// ---- render_digest เต็ม pipeline ----
+
+test "render_digest ตรงกับ fixture เต็มมือ (เรียงวันที่/blog แล้ว)" {
+    let expected = "requests/day\n2027-01-01  ████████████████████ 2\n2027-01-02  ████████████████████ 2\n\nrequests/blog\ntummy    ████████████████████ 2\nneng     ██████████ 1\nunknown  ██████████ 1\n\nscale: max-normalized, 20 cols = chart max\n"
+    assert render_digest(LOGSUM_OUT, false) == expected
+}
+
+test "render_digest: --ascii fallback ใช้ # แทน block character" {
+    let expected = "requests/day\n2027-01-01  #################### 2\n2027-01-02  #################### 2\n\nrequests/blog\ntummy    #################### 2\nneng     ########## 1\nunknown  ########## 1\n\nscale: max-normalized, 20 cols = chart max\n"
+    assert render_digest(LOGSUM_OUT, true) == expected
+}
+
+test "sort: วันที่มาก→น้อย, blog hits มาก→น้อยแล้วชื่อ (differential กับลำดับ fixture มือ)" {
+    // file order: วันที่สลับกัน, blog = zz(1) aa(3) mm(1) — เรียงแล้วต้องได้ aa mm zz
+    let text = "date        hits   ok   err   avg_ms\n2027-01-02   1   1   0   10\n2027-01-01   1   1   0   10\n\nper blog:\nblog       hits   ok   err   avg_ms\nzz   1   1   0   10\naa   3   3   0   10\nmm   1   1   0   10\n"
+    let expected = "requests/day\n2027-01-01  #################### 1\n2027-01-02  #################### 1\n\nrequests/blog\naa  #################### 3\nmm  ###### 1\nzz  ###### 1\n\nscale: max-normalized, 20 cols = chart max\n"
+    assert render_digest(text, true) == expected
+}
