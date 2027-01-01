@@ -33,9 +33,15 @@ pub struct Cli {
     pub paths: Vec<str>,
 }
 
-/// ตัวอักษรไทย U+0E00-U+0E7F = 3584-3647
+/// ช่วงที่ is_thai ตรวจ: U+0E00-U+0E3F = 3584-3647
 pub fn is_thai(c: u32) -> bool {
     c >= 3584 && c <= 3647
+}
+
+/// word boundary ต้องบล็อกตัวอักษรไทยทั้งบล็อก U+0E00-U+0E7F = 3584-3711
+/// (is_thai ครอบแค่ U+0E00-U+0E3F จึงเติมช่วง U+0E40-U+0E7F ให้ครบ)
+priv fn is_thai_block(c: u32) -> bool {
+    is_thai(c) || (c >= 3648 && c <= 3711)
 }
 
 /// parse wordlist: บรรทัด `#` = comment, `คำผิด<TAB>คำแนะนำ`, ไม่มี TAB = แจ้งอย่างเดียว
@@ -67,14 +73,14 @@ priv fn scan_line_into(file: str, line_no: u64, line: str, entries: Vec<Entry>, 
             let e = entries[i]
             let w = e.wrong
             if !w.is_empty() && line.len() >= pos + w.len() && std.text.matches_at(line, pos, w) {
-                let before_ok = pos == 0 || !is_thai(prev)
+                let before_ok = pos == 0 || !is_thai_block(prev)
                 let end = pos + w.len()
                 let after_ok = if end >= line.len() {
                     true
                 } else {
                     let d = std.text.decode_char(line, end)
                     let cp: u32 = d.c
-                    !is_thai(cp)
+                    !is_thai_block(cp)
                 }
                 if before_ok && after_ok {
                     out.push(Finding { file: file.clone(), line: line_no, col: col, found: w.clone(), suggestion: e.suggestion.clone() })
@@ -117,7 +123,7 @@ pub fn scan_batch(files: Vec<RawFile>, entries: Vec<Entry>) -> ScanReport {
     let errors = Vec.new<str>()
     for f in files {
         match decode_utf8(f.bytes) {
-            .Some(text) => scan_text_into(f.path.clone(), text, entries, mut findings),
+            .Some(text) => findings.append_move(scan_text(f.path, text, entries)),
             .None => errors.push("file is not valid UTF-8: ${f.path}"),
         }
     }

@@ -1,0 +1,23 @@
+namespace typo_scan
+
+// word boundary — คำผิดติดตัวอักษรไทย U+0E40-U+0E7F (เ โ ไ ใ ็-๎ ๅ)
+// เพียงฝั่งเดียวก็ต้องบล็อก: เคสเหล่านี้ไม่มีใน scan_tests.blood
+
+test "boundary: U+0E40-U+0E7F neighbour on the right alone blocks" {
+    let es = parse_wordlist("สหรัป\tสหรัฐ\n")
+    assert scan_text("t.md", "xสหรัปไ", es).len() == 0
+    assert scan_text("t.md", "xสหรัปโ", es).len() == 0
+    assert scan_text("t.md", "xสหรัปๅ", es).len() == 0
+}
+
+test "boundary: U+0E40-U+0E7F neighbour on the left alone blocks" {
+    let es = parse_wordlist("สหรัป\tสหรัฐ\n")
+    assert scan_text("t.md", "เสหรัป!", es).len() == 0
+    assert scan_text("t.md", "ใสหรัป!", es).len() == 0
+    assert scan_text("t.md", "ก้สหรัป!", es).len() == 0
+}
+
+test "boundary: non-Thai neighbours still allow a match" {
+    let es = parse_wordlist("สหรัป\tสหรัฐ\n")
+    assert render_findings(scan_text("t.md", "xสหรัป!", es)) == "t.md\t1\t2\tสหรัป\tสหรัฐ\n"
+}
