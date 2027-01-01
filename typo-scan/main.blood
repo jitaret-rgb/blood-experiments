@@ -21,6 +21,16 @@ priv fn load_wordlist(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdi
     }
 }
 
+/// path ของ wordlist เริ่มต้น ~/.hermes/thai-typos.txt — .None ถ้าไม่มี $HOME
+priv fn default_wordlist_path() -> Option<str> needs { std.sys.Env } {
+    let out: Option<str> = .None
+    let home = std.sys.Env.var("HOME")
+    if home is .Some(h) {
+        out = .Some(std.path.join(h, ".hermes/thai-typos.txt"))
+    }
+    out
+}
+
 /// ประเภทการจัดการ entry ใน collect_md — ตรึงพฤติกรรม dot-dir/symlink/.md ด้วย input จำลอง
 @derive(Copy, std.Eq)
 pub enum EntryAction {
@@ -116,9 +126,9 @@ pub fn main() -> u8 fails { std.sys.IoError } {
         if cli.wordlist is .Some(p) {
             wl_path = p.clone()
         } else {
-            let home = std.sys.Env.var("HOME")
-            if home is .Some(h) {
-                wl_path = std.path.join(h, ".hermes/thai-typos.txt")
+            let d = default_wordlist_path()
+            if d is .Some(p) {
+                wl_path = p.clone()
             } else {
                 std.sys.Stdio.eprintln("typo-scan: cannot find home directory; pass --wordlist FILE")
                 return 2

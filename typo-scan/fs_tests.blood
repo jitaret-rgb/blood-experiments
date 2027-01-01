@@ -1,0 +1,299 @@
+namespace typo_scan
+
+// ---------------------------------------------------------------------------
+// FS-level tests — อ่าน fixture จริงจากดิสก์ผ่าน pipeline เดียวกับ main
+// (collect_md + load_wordlist + parse_wordlist + scan_batch + exit_code)
+//
+// cwd ของ test runner ไม่แน่นอน: ระบุ fixtures root ด้วย probe สอง candidate
+// (`fixtures/` เมื่อ cwd = แพ็กเกจ, `typo-scan/fixtures/` เมื่อ cwd = repo root)
+// — ทดสอบกับ path ที่ test เห็นจริง ไม่พึ่ง mirror ในไฟล์ทดสอบ
+// ---------------------------------------------------------------------------
+
+priv fn fixtures_root() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("fixtures/wordlist.txt")? {
+        return "fixtures"
+    }
+    "typo-scan/fixtures"
+}
+
+/// render ตาราง entry จากไฟล์ wordlist จริง — ตรึงครบทุกบรรทัดใน assert เดียว
+priv fn render_entries(es: Vec<Entry>) -> str {
+    let out = ""
+    for e in es {
+        out.push("${e.wrong}\t${e.suggestion}\n")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// e2e: collect_md บน fixtures จริง — recursive เจอ notes/deep.md,
+// .txt ไม่เข้า, skipped ว่าง (ไม่มี symlink ใน fixtures)
+// ---------------------------------------------------------------------------
+
+test "fs: collect_md on real fixtures dir recurses notes/ and keeps only .md" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let root = fixtures_root()?
+        let files = Vec.new<str>()
+        let skipped = Vec.new<str>()
+        collect_md(root, mut files, mut skipped)?
+        files.sort()
+        assert files.len() == 7
+        assert files[0] == std.path.join(root, "badutf8.md")
+        assert files[1] == std.path.join(root, "basics.md")
+        assert files[2] == std.path.join(root, "clean.md")
+        assert files[3] == std.path.join(root, "crlf.md")
+        assert files[4] == std.path.join(root, "edges.md")
+        assert files[5] == std.path.join(root, "embedded.md")
+        assert files[6] == std.path.join(root, "notes/deep.md")
+        let all = std.text.join(files, "\n")
+        assert all.contains("notes/deep.md")
+        assert !all.contains("notmarkdown.txt")
+        assert !all.contains("wordlist")
+        assert skipped.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// e2e: pipeline ครบวงจรบนไฟล์จริง — ตรึงผลลัพธ์ทุกแถว (เท่ากับค่าจาก Python
+// reference ที่คิดจากไบต์ดิสก์), summary, badutf8 -> error, exit 2
+// ---------------------------------------------------------------------------
+
+test "fs: full pipeline over real fixtures pins rows, summary, badutf8 error, exit 2" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let root = fixtures_root()?
+        let wl_text = load_wordlist(std.path.join(root, "wordlist.txt")) ?? ""
+        let entries = parse_wordlist(wl_text)
+        assert entries.len() == 8
+        let collected = Vec.new<str>()
+        let skipped = Vec.new<str>()
+        collect_md(root, mut collected, mut skipped)?
+        collected.sort()
+        let raws = Vec.new<RawFile>()
+        for p in collected {
+            let b: Option<Vec<u8>> = try std.sys.Fs.read(p)
+            match b {
+                .Some(bytes) => raws.push(RawFile { path: p.clone(), bytes: bytes }),
+                .None => (),
+            }
+        }
+        let report = scan_batch(raws, entries)
+        assert render_findings(report.findings) == "$root/basics.md\t1\t11\tสหรัป\tสหรัฐ\n$root/basics.md\t2\t2\tสหรัป\tสหรัฐ\n$root/basics.md\t2\t10\tโอกาศ\tโอกาส\n$root/basics.md\t3\t1\tที่สุก\tที่สุด\n$root/basics.md\t4\t14\tหนักสือ\tหนังสือ\n$root/crlf.md\t1\t5\tสหรัป\tสหรัฐ\n$root/crlf.md\t3\t2\tโอกาศ\tโอกาส\n$root/edges.md\t1\t1\tคำผิด\t\n$root/edges.md\t1\t12\tคำผิด\t\n$root/edges.md\t1\t23\tคำผิด\t\n$root/edges.md\t2\t2\tสหรัป\tสหรัฐ\n$root/edges.md\t3\t5\tที่สุก\tที่สุด\n$root/notes/deep.md\t1\t10\tสหรัป\tสหรัฐ\n"
+        assert render_summary(report.findings) == "พบ 13 คำผิด ใน 4 ไฟล์\n"
+        assert report.errors.len() == 1
+        assert report.errors[0] == "file is not valid UTF-8: $root/badutf8.md"
+        assert exit_code(report.findings.len(), report.errors.len()) == 2
+    }
+}
+
+// ---------------------------------------------------------------------------
+// e2e: path ที่ไม่มีจริง -> error แบบเดียวกับ main -> exit 2
+// ---------------------------------------------------------------------------
+
+test "fs: missing path errors like main and exits 2" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let root = fixtures_root()?
+        let missing = std.path.join(root, "no-such-dir/no-such-file.md")
+        let collected = Vec.new<str>()
+        let skipped = Vec.new<str>()
+        let read_errors = Vec.new<str>()
+        let ok = try { collect_md(missing, mut collected, mut skipped)?; true } catch { std.sys.IoError { .. } => false }
+        assert !ok
+        if !ok {
+            read_errors.push("cannot access path: $missing")
+        }
+        assert read_errors.len() == 1
+        assert read_errors[0] == "cannot access path: $missing"
+        assert exit_code(0, read_errors.len()) == 2
+    }
+}
+
+// ---------------------------------------------------------------------------
+// read-error -> exit 2: ไฟล์หายไประหว่าง collect กับ read (race จริง)
+// ต้องได้ "cannot read file: ..." แบบเดียวกับ main แล้ว exit 2
+// ---------------------------------------------------------------------------
+
+test "fs: vanished file before read errors cannot-read and exits 2" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let t = std.r#test.TempDir.with_prefix("tyscan")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.r#test.TempDir.path(t)
+        let gone = std.path.join(root, "gone.md")
+        std.sys.Fs.write(gone, std.bytes.of_str("เจอ สหรัป\n"))?
+        let collected = Vec.new<str>()
+        let skipped = Vec.new<str>()
+        collect_md(root, mut collected, mut skipped)?
+        assert collected.len() == 1
+        std.sys.Fs.remove(gone)?
+        let raws = Vec.new<RawFile>()
+        let read_errors = Vec.new<str>()
+        for p in collected {
+            let b: Option<Vec<u8>> = try std.sys.Fs.read(p)
+            match b {
+                .Some(bytes) => raws.push(RawFile { path: p.clone(), bytes: bytes }),
+                .None => read_errors.push("cannot read file: $p"),
+            }
+        }
+        assert read_errors.len() == 1
+        assert read_errors[0] == "cannot read file: $gone"
+        let es = parse_wordlist("สหรัป\tสหรัฐ\n")
+        let report = scan_batch(raws, es)
+        for e in read_errors {
+            report.errors.push(e.clone())
+        }
+        assert report.findings.len() == 0
+        assert report.errors.len() == 1
+        assert exit_code(report.findings.len(), report.errors.len()) == 2
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wordlist จริง: fixtures/wordlist.txt -> parse ครบ 8 entries + match ทุกคำ
+// ---------------------------------------------------------------------------
+
+test "fs: real fixtures/wordlist.txt parses to 8 entries and matches every word" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
+        let root = fixtures_root()?
+        let wl_text = load_wordlist(std.path.join(root, "wordlist.txt")) ?? ""
+        let es = parse_wordlist(wl_text)
+        assert render_entries(es) == "สหรัป\tสหรัฐ\nโอกาศ\tโอกาส\nที่สุก\tที่สุด\nหนักสือ\tหนังสือ\nเศษฐกิจ\tเศรษฐกิจ\nปะมาณ\tประมาณ\nเดียวนี้\tเดี๋ยวนี้\nคำผิด\t\n"
+        assert render_findings(scan_text("w.md", "สหรัป โอกาศ ที่สุก หนักสือ เศษฐกิจ ปะมาณ เดียวนี้ คำผิด", es)) == "w.md\t1\t1\tสหรัป\tสหรัฐ\nw.md\t1\t7\tโอกาศ\tโอกาส\nw.md\t1\t13\tที่สุก\tที่สุด\nw.md\t1\t20\tหนักสือ\tหนังสือ\nw.md\t1\t28\tเศษฐกิจ\tเศรษฐกิจ\nw.md\t1\t36\tปะมาณ\tประมาณ\nw.md\t1\t42\tเดียวนี้\tเดี๋ยวนี้\nw.md\t1\t51\tคำผิด\t\n"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wordlist จริง (เคส BOM/CRLF เดิม): เขียนไฟล์จริงลง TempDir แล้วโหลดผ่าน
+// load_wordlist (path เดียวกับ main) — BOM ต้องไม่เกาะ entry แรก
+// ---------------------------------------------------------------------------
+
+test "fs: wordlist with BOM and CRLF on disk parses and matches first entry" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let t = std.r#test.TempDir.with_prefix("tyscan")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let bom = std.text.from_scalar('\u{feff}')
+        let p = std.path.join(std.r#test.TempDir.path(t), "wl.txt")
+        std.sys.Fs.write(p, std.bytes.of_str("${bom}สหรัป\tสหรัฐ\r\nโอกาศ\tโอกาส\r\n"))?
+        let raw = std.sys.Fs.read(p)?
+        assert raw.len() > 3
+        assert raw[0] == 239
+        assert raw[1] == 187
+        assert raw[2] == 191
+        assert raw.contains(13)
+        let wl_text = load_wordlist(p) ?? ""
+        let es = parse_wordlist(wl_text)
+        assert es.len() == 2
+        assert es[0].wrong == "สหรัป"
+        assert es[0].suggestion == "สหรัฐ"
+        assert es[1].wrong == "โอกาศ"
+        assert es[1].suggestion == "โอกาส"
+        assert render_findings(scan_text("t.md", "เจอ สหรัป และ โอกาศ", es)) == "t.md\t1\t5\tสหรัป\tสหรัฐ\nt.md\t1\t15\tโอกาศ\tโอกาส\n"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// symlink จริงใน TempDir: ต้อง warning ระบุชื่อ + สรุปนับจำนวน
+// และห้ามกลายเป็น finding (fix2) — ตรวจผ่าน list/lstat จริง
+// ---------------------------------------------------------------------------
+
+test "fs: real symlink is warned and never counted as a finding" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let t = std.r#test.TempDir.with_prefix("tyscan")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.r#test.TempDir.path(t)
+        let a = std.path.join(root, "a.md")
+        let l = std.path.join(root, "l.md")
+        std.sys.Fs.write(a, std.bytes.of_str("เจอ สหรัป\n"))?
+        std.sys.Fs.symlink("a.md", l)?
+        let collected = Vec.new<str>()
+        let skipped = Vec.new<str>()
+        collect_md(root, mut collected, mut skipped)?
+        assert collected.len() == 1
+        assert collected[0] == a
+        assert skipped.len() == 1
+        assert skipped[0] == l
+        assert render_skipped(skipped) == "warning: skipped symlink: $l\nข้าม symlink 1 รายการ\n"
+        // symlink ไม่ถูกอ่าน: finding มาจาก a.md เท่านั้น
+        let es = parse_wordlist("สหรัป\tสหรัฐ\n")
+        let raws = Vec.new<RawFile>()
+        for p in collected {
+            let bytes = std.sys.Fs.read(p)?
+            raws.push(RawFile { path: p.clone(), bytes: bytes })
+        }
+        let report = scan_batch(raws, es)
+        assert report.findings.len() == 1
+        assert report.findings[0].file == a
+        assert render_findings(report.findings) == "$a\t1\t5\tสหรัป\tสหรัฐ\n"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// dot rules บน FS จริง: .hidden.md ยังถูกสแกน (dot-dir เท่านั้นที่ข้าม),
+// .git/ ไม่ recurse, .txt ไม่เข้า
+// ---------------------------------------------------------------------------
+
+test "fs: .hidden.md is scanned while dot-dirs and .txt stay out (real FS)" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let t = std.r#test.TempDir.with_prefix("tyscan")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = std.r#test.TempDir.path(t)
+        let hidden = std.path.join(root, ".hidden.md")
+        let gitdir = std.path.join(root, ".git")
+        let gitfile = std.path.join(gitdir, "x.md")
+        let plain = std.path.join(root, "plain.txt")
+        let notes = std.path.join(root, "notes")
+        let deep = std.path.join(notes, "deep.md")
+        std.sys.Fs.write(hidden, std.bytes.of_str("เจอ สหรัป\n"))?
+        std.sys.Fs.make_dir_all(gitdir)?
+        std.sys.Fs.write(gitfile, std.bytes.of_str("เจอ สหรัป\n"))?
+        std.sys.Fs.write(plain, std.bytes.of_str("เจอ สหรัป\n"))?
+        std.sys.Fs.make_dir_all(notes)?
+        std.sys.Fs.write(deep, std.bytes.of_str("เจอ โอกาศ\n"))?
+        let collected = Vec.new<str>()
+        let skipped = Vec.new<str>()
+        collect_md(root, mut collected, mut skipped)?
+        collected.sort()
+        assert collected.len() == 2
+        assert collected[0] == hidden
+        assert collected[1] == deep
+        assert skipped.is_empty()
+        // .hidden.md ถูกสแกนจริง: ต้องเจอ finding จากไฟล์นั้น
+        let es = parse_wordlist("สหรัป\tสหรัฐ\nโอกาศ\tโอกาส\n")
+        let raws = Vec.new<RawFile>()
+        for p in collected {
+            let bytes = std.sys.Fs.read(p)?
+            raws.push(RawFile { path: p.clone(), bytes: bytes })
+        }
+        let report = scan_batch(raws, es)
+        assert render_findings(report.findings) == "$hidden\t1\t5\tสหรัป\tสหรัฐ\n$deep\t1\t5\tโอกาศ\tโอกาส\n"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// default wordlist path: ~/.hermes/thai-typos.txt จาก $HOME จริง (Env.Test)
+// — โหลดไฟล์จริงจากดิสก์ผ่าน load_wordlist แล้ว match ได้
+// ---------------------------------------------------------------------------
+
+test "fs: default wordlist path reads real $HOME/.hermes/thai-typos.txt" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.unset("HOME")
+        let miss = match default_wordlist_path() { .Some(s) => s.clone(), .None => "<none>" }
+        assert miss == "<none>"
+        let t = std.r#test.TempDir.new_in("/tmp", "tyscan")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let home = std.r#test.TempDir.path(t)
+        std.sys.Env.Test.set("HOME", home)
+        let want = std.path.join(home, ".hermes/thai-typos.txt")
+        let got = match default_wordlist_path() { .Some(s) => s.clone(), .None => "<none>" }
+        assert got == want
+        // ยังไม่มีไฟล์จริง: load_wordlist ต้องคืน .None
+        let missing_wl = match load_wordlist(got) { .Some(s) => s.clone(), .None => "<none>" }
+        assert missing_wl == "<none>"
+        // สร้างไฟล์จริงแล้วโหลดผ่าน path เดิมที่ main ใช้
+        let hd = std.path.join(home, ".hermes")
+        std.sys.Fs.make_dir_all(hd)?
+        std.sys.Fs.write(want, std.bytes.of_str("สหรัป\tสหรัฐ\n"))?
+        let wl_text = load_wordlist(got) ?? ""
+        let es = parse_wordlist(wl_text)
+        assert render_entries(es) == "สหรัป\tสหรัฐ\n"
+        assert render_findings(scan_text("t.md", "เจอ สหรัป", es)) == "t.md\t1\t5\tสหรัป\tสหรัฐ\n"
+    }
+}
