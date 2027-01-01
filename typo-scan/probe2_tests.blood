@@ -1,0 +1,48 @@
+namespace typo_scan
+
+test "probe2: Stdio.Null" {
+    provide { std.sys.Stdio.Null } {
+        std.sys.Stdio.write_out("x\n")?
+        std.sys.Stdio.eprintln("y")
+    }
+}
+
+test "probe2: Fs.Empty" {
+    provide { std.sys.Fs.Empty } {
+        let b = std.sys.Fs.exists("a.md")
+        assert !b
+    }
+}
+
+test "probe2: SimFs + SimDisk roundtrip" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        std.sys.write_text("dir/a.md", "hi สหรัป\n")?
+        std.sys.Fs.make_dir_all("dir/notes")?
+        std.sys.write_text("dir/notes/deep.md", "deep\n")?
+        let es = std.sys.Fs.list("dir")?
+        assert es.len() == 2
+        let t = std.sys.Fs.lstat("dir/a.md")?
+        assert t.kind == std.sys.FileKind.File
+    }
+}
+
+test "probe2: SimFs symlink entry" {
+    provide { std.sim.SimDisk(), std.sys.SimFs } {
+        std.sim.Disk.run(std.sim.SimOp.Symlink { target: "a.md", link: "l.md" })?
+        let es = std.sys.Fs.list(".")?
+        let saw = false
+        for e in es {
+            if e.name == "l.md" && e.kind == std.sys.FileKind.Symlink { saw = true }
+        }
+        assert saw
+    }
+}
+
+test "probe2: SimSysEnv" {
+    provide { std.sim.SimEnvStore(), std.sim.SimSysEnv } {
+        std.sim.Env.set_var("HOME", "/home/x")
+        let h = std.sys.Env.var("HOME")
+        let got = match h { .Some(v) => v.clone(), .None => "<none>" }
+        assert got == "/home/x"
+    }
+}
